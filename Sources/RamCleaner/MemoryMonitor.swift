@@ -1,0 +1,575 @@
+import AppKit
+import RamCleanerCore
+import ServiceManagement
+import UserNotifications
+import Darwin
+
+@MainActor
+final class MemoryMonitor {
+    let assistant = AssistantState()
+    let diagnosticMode = CommandLine.arguments.contains("--smoke-test") || CommandLine.arguments.contains("--memory-profile")
+    let historyStore = HistoryStore()
+    let historySessionID = UUID().uuidString
+    var historyRecordingEnabled = UserDefaults.standard.object(forKey: "historyRecordingEnabled") as? Bool ?? true
+    var historyError: String?
+    var historyWriteTask: Task<Void, Never>?
+    var historySampling = HistorySamplingPolicy()
+    var historyStopping = false
+    var snapshot: MemorySnapshot?
+    private(set) var processMemoryHistory = ProcessMemoryHistory()
+    var apps: [AppUsage] = []
+    var processes: [ProcessEntry] = []
+    private var highMemoryEntries: [ProcessEntry] = []
+    private let originInspector = ProcessOriginInspector()
+    private(set) var processOrigins: [ProcessIdentity: ProcessOriginSummary] = [:]
+    var highMemoryProcesses: [ProcessEntry] {
+        guard !processReadFailed, let sampled = lastProcessSampleUptime,
+              ProcessInfo.processInfo.systemUptime - sampled <= 30 else { return [] }
+        return highMemoryEntries
+    }
+    var sharedWebKitBytes: UInt64 = 0
+    var sharedWebKitCount = 0
+    var isRefreshing = false
+    private(set) var isUserRefreshing = false
+    var error: String?
+    var actionMessage: String? { didSet { onUpdate?() } }
+    var alertsEnabled = UserDefaults.standard.bool(forKey: "pressureAlerts") { didSet { onUpdate?() } }
+    lazy var loginEnabled = SMAppService.mainApp.status == .enabled { didSet { onUpdate?() } }
+    var frontmostPID: Int32?
+    var processReadFailed = false
+    var lastAppUpdate: Date?
+    private var lastProcessSampleUptime: TimeInterval?
+    var onUpdate: (() -> Void)?
+    private(set) var isVisible = false
+    private var timer: Timer?
+    private var pressureSource: DispatchSourceMemoryPressure?
+    private var lastAlert = Date.distantPast
+    private var previousPressure: MemoryPressure = .unknown
+    private var pendingProcessRefresh = false
+    private var pendingUserRefresh = false
+    private var activationObserver: NSObjectProtocol?
+    private var quitTimer: Timer?
+    private var pendingQuits: [ProcessIdentity: PendingQuit] = [:]
+    private var developmentStopRequests: Set<ProcessIdentity> = []
+
+    private struct PendingQuit {
+        enum Target { case process(ProcessEntry), app(AppUsage), emulator(ProcessEntry), gradle(ProcessEntry), localhost(ProcessEntry) }
+        var attempt: QuitAttempt
+        let target: Target
+        var forceRequested = false
+        let actionID: String
+
+        var name: String {
+            switch target {
+            case let .process(entry): return "\(entry.category.rawValue) PID \(entry.id)"
+            case let .app(usage): return usage.app.name
+            case let .emulator(entry): return "Android emulator PID \(entry.id)"
+            case let .gradle(entry): return "Gradle daemon PID \(entry.id)"
+            case let .localhost(entry): return "Local server PID \(entry.id)"
+            }
+        }
+    }
+
+    func start() {
+        assistant.onHistoryEvent = { [weak self] event in self?.recordHistoryEvent(event) }
+        recordHistoryEvent(HistoryEvent(kind: .sessionStarted, message: "RamCleaner started."))
+        activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] notification in
+            let pid = (notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.processIdentifier
+            Task { @MainActor in
+                guard let self, let pid, pid != ProcessInfo.processInfo.processIdentifier else { return }
+                self.frontmostPID = pid
+                self.refresh()
+            }
+        }
+        refresh()
+        scheduleTimer()
+        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.normal, .warning, .critical], queue: .main)
+        source.setEventHandler { [weak self] in
+            Task { @MainActor in self?.refresh() }
+        }
+        source.resume()
+        pressureSource = source
+    }
+
+    func setVisible(_ visible: Bool) {
+        guard visible != isVisible else { return }
+        isVisible = visible
+        scheduleTimer()
+        if visible {
+            refresh()
+        } else {
+            // Keep the latest process snapshot available; only the panel is released.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+                guard let self, !self.isVisible else { return }
+                OwnMemoryUsage.releaseUnusedAllocations()
+            }
+        }
+    }
+
+    private func scheduleTimer() {
+        timer?.invalidate()
+        let interval: TimeInterval = isVisible ? 1 : 5
+        let refreshTimer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.refresh()
+            }
+        }
+        refreshTimer.tolerance = isVisible ? 0.1 : 0.5
+        // Continue refreshing while the user scrolls or interacts with the panel.
+        RunLoop.main.add(refreshTimer, forMode: .common)
+        timer = refreshTimer
+    }
+
+    func refresh(userInitiated: Bool = false) {
+        guard !isRefreshing else {
+            pendingProcessRefresh = true
+            if userInitiated {
+                pendingUserRefresh = true
+                isUserRefreshing = true
+                onUpdate?()
+            }
+            return
+        }
+        isRefreshing = true
+        isUserRefreshing = userInitiated
+        onUpdate?()
+        let foreground = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        if foreground != ProcessInfo.processInfo.processIdentifier { frontmostPID = foreground }
+        let identities = Self.runningApps()
+        let sampleUptime = ProcessInfo.processInfo.systemUptime
+        let originInspector = originInspector
+        Task {
+            let result = await Task.detached(priority: .utility) {
+                let memory = MemorySnapshot.read()
+                let processes = ProcessSample.readAll()
+                let usage = processes.map { AppGrouping.group(apps: identities, processes: $0) }
+                let webKit = processes.map { AppGrouping.unattributedWebKit(processes: $0, groups: usage ?? []) } ?? []
+                let entries = processes.map { AgentActivityBridge.applying(
+                    to: BlenderActivityBridge.applying(to: DevelopmentProcessBridge.applying(
+                        to: ProcessInventory.entries(processes: $0), samples: $0)), samples: $0) } ?? []
+                let enriched = Dictionary(entries.map { (ProcessIdentity($0.sample), $0) },
+                                          uniquingKeysWith: { first, _ in first })
+                let highMemory = processes.map { samples in
+                    AgentActivityBridge.applying(to: BlenderActivityBridge.applying(
+                        to: ProcessInventory.highMemoryEntries(processes: samples).map {
+                            enriched[ProcessIdentity($0.sample)] ?? $0
+                        }), samples: samples)
+                } ?? []
+                let origins = await originInspector.summaries(entries: highMemory, samples: processes ?? [], now: sampleUptime)
+                return (memory, usage, webKit, entries, processes, highMemory, origins)
+            }.value
+            isRefreshing = false
+            // Keep the user's indicator active if their click queued another scan.
+            isUserRefreshing = pendingUserRefresh
+            acceptMemory(result.0)
+            processReadFailed = result.1 == nil
+            processMemoryHistory.prune(now: sampleUptime)
+            if let usage = result.1 {
+                processMemoryHistory.record(samples: result.4 ?? [], apps: identities, now: sampleUptime)
+                apps = usage
+                self.processes = result.3
+                highMemoryEntries = result.5
+                processOrigins = result.6
+                sharedWebKitBytes = result.2.reduce(0) { $0 + $1.residentBytes }
+                sharedWebKitCount = result.2.count
+                lastAppUpdate = Date()
+                lastProcessSampleUptime = sampleUptime
+                assistant.observe(samples: result.4 ?? [], entries: self.processes, groups: apps,
+                                  foreground: frontmostPID)
+            }
+            recordHistorySample(memory: result.0, samples: result.4, uptime: sampleUptime)
+            runAssistant()
+            onUpdate?()
+            if pendingProcessRefresh {
+                let queuedByUser = pendingUserRefresh
+                pendingProcessRefresh = false
+                pendingUserRefresh = false
+                refresh(userInitiated: queuedByUser)
+            }
+        }
+    }
+
+    private func acceptMemory(_ memory: MemorySnapshot?) {
+        guard let memory else {
+            error = "Memory readings are unavailable. Try refreshing."
+            return
+        }
+        error = nil
+        snapshot = memory
+        checkAlert(memory.pressure)
+    }
+
+    static func runningApps() -> [AppIdentity] {
+        NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular && !$0.isTerminated }.map {
+            AppIdentity(pid: $0.processIdentifier, name: $0.localizedName ?? "App",
+                        bundlePath: $0.bundleURL?.resolvingSymlinksInPath().path ?? "", bundleIdentifier: $0.bundleIdentifier)
+        }
+    }
+
+    func protectionReason(for usage: AppUsage) -> String? {
+        if usage.id == ProcessInfo.processInfo.processIdentifier { return "This app" }
+        if usage.app.bundleIdentifier == "com.apple.finder" { return "Finder" }
+        if usage.id == frontmostPID { return "In use" }
+        return nil
+    }
+
+    func protectionReason(for entry: ProcessEntry) -> String? {
+        if entry.id == ProcessInfo.processInfo.processIdentifier { return "This app" }
+        if entry.id == frontmostPID { return "In use" }
+        if assistant.protectedPIDs.contains(entry.id) { return "In use" }
+        if !entry.canStop { return entry.category == .webkit ? "Shared" : "Read only" }
+        return nil
+    }
+
+    var cleanupOpportunities: [OptimizationOpportunity] {
+        guard !processReadFailed, let sampled = lastProcessSampleUptime,
+              ProcessInfo.processInfo.systemUptime - sampled <= 30 else { return [] }
+        let foreground = NSWorkspace.shared.frontmostApplication
+        let bundle = foreground?.bundleURL?.resolvingSymlinksInPath().path
+        return assistant.opportunities.filter { opportunity in
+            let entry = opportunity.entry
+            let foregroundHelper = bundle.map { entry.sample.path.hasPrefix($0 + "/") } ?? false
+            return opportunity.meetsDisplayThresholds && protectionReason(for: entry) == nil &&
+                entry.id != foreground?.processIdentifier && !foregroundHelper
+        }
+    }
+
+    var agentHosts: [AgentHostSummary] {
+        guard !processReadFailed, let sampled = lastProcessSampleUptime,
+              ProcessInfo.processInfo.systemUptime - sampled <= 30 else { return [] }
+        return AgentHostSummary.group(entries: processes)
+    }
+
+    var manualEmulators: [ProcessEntry] {
+        guard !processReadFailed, let sampled = lastProcessSampleUptime,
+              ProcessInfo.processInfo.systemUptime - sampled <= 30 else { return [] }
+        return processes.filter(\.canManuallyStopEmulator)
+    }
+
+    var manualGradleDaemons: [ProcessEntry] {
+        guard !processReadFailed, let sampled = lastProcessSampleUptime,
+              ProcessInfo.processInfo.systemUptime - sampled <= 30 else { return [] }
+        return processes.filter(\.canManuallyStopGradle)
+    }
+
+    var manualLocalhosts: [ProcessEntry] {
+        guard !processReadFailed, let sampled = lastProcessSampleUptime,
+              ProcessInfo.processInfo.systemUptime - sampled <= 30 else { return [] }
+        return processes.filter(\.canManuallyStopLocalhost)
+    }
+
+    func canStopLocalhost(_ entry: ProcessEntry) -> Bool {
+        // An explicit server stop remains available while its parent editor is in use.
+        entry.canManuallyStopLocalhost && entry.id != ProcessInfo.processInfo.processIdentifier &&
+            entry.id != frontmostPID && entry.id != NSWorkspace.shared.frontmostApplication?.processIdentifier &&
+            manualLocalhosts.contains { ProcessIdentity($0.sample) == ProcessIdentity(entry.sample) }
+    }
+
+    func stopLocalhost(_ entry: ProcessEntry) {
+        guard canStopLocalhost(entry), let current = manualLocalhosts.first(where: {
+            ProcessIdentity($0.sample) == ProcessIdentity(entry.sample)
+        }) else {
+            actionMessage = "Server stop canceled: this process is no longer available."
+            refresh(); return
+        }
+        beginQuit(sample: current.sample, target: .localhost(current)) {
+            current.requestLocalhostStop()
+        }
+    }
+
+    func canStopGradle(_ entry: ProcessEntry) -> Bool {
+        entry.canManuallyStopGradle && protectionReason(for: entry) == nil &&
+            entry.id != NSWorkspace.shared.frontmostApplication?.processIdentifier &&
+            manualGradleDaemons.contains { ProcessIdentity($0.sample) == ProcessIdentity(entry.sample) }
+    }
+
+    func stopGradle(_ entry: ProcessEntry) {
+        guard canStopGradle(entry), let current = manualGradleDaemons.first(where: {
+            ProcessIdentity($0.sample) == ProcessIdentity(entry.sample)
+        }) else {
+            actionMessage = "Gradle stop canceled: this daemon is no longer idle or available."
+            refresh(); return
+        }
+        beginQuit(sample: current.sample, target: .gradle(current)) {
+            DevelopmentProcessBridge.requestGradleStop(current)
+        }
+    }
+
+    func canStopEmulator(_ entry: ProcessEntry) -> Bool {
+        entry.canManuallyStopEmulator && entry.id != ProcessInfo.processInfo.processIdentifier &&
+            entry.id != NSWorkspace.shared.frontmostApplication?.processIdentifier &&
+            manualEmulators.contains { ProcessIdentity($0.sample) == ProcessIdentity(entry.sample) }
+    }
+
+    func stopEmulator(_ entry: ProcessEntry) {
+        guard canStopEmulator(entry) else {
+            actionMessage = "Emulator stop canceled: the process changed or is no longer available."
+            refresh(); return
+        }
+        let identity = ProcessIdentity(entry.sample)
+        guard !isQuitting(entry.sample) else { return }
+        developmentStopRequests.insert(identity)
+        actionMessage = "Requesting Android shutdown for emulator PID \(entry.id)…"
+        Task {
+            let result = await Task.detached(priority: .userInitiated) {
+                DevelopmentProcessBridge.requestEmulatorStop(entry)
+            }.value
+            developmentStopRequests.remove(identity)
+            completeQuitRequest(sample: entry.sample, target: .emulator(entry),
+                                actionID: UUID().uuidString, result: result)
+            onUpdate?()
+        }
+    }
+
+    private func cleanupEntry(for sample: ProcessSample) -> ProcessEntry? {
+        guard let entry = cleanupOpportunities.first(where: { $0.identity == ProcessIdentity(sample) })?.entry,
+              BlenderActivityBridge.allowsAutomaticCleanup(entry, entries: processes) else { return nil }
+        return entry
+    }
+
+    func isQuitting(_ sample: ProcessSample) -> Bool {
+        pendingQuits[ProcessIdentity(sample)] != nil || developmentStopRequests.contains(ProcessIdentity(sample))
+    }
+
+    func quit(_ entry: ProcessEntry) {
+        guard let current = cleanupEntry(for: entry.sample) else {
+            actionMessage = "Quit canceled: this process is no longer a safe idle cleanup candidate."
+            recordHistoryEvent(HistoryEvent(kind: .actionRejected, message: actionMessage!, identity: ProcessIdentity(entry.sample)))
+            refresh()
+            return
+        }
+        beginQuit(sample: current.sample, target: .process(current)) {
+            DevelopmentProcessBridge.requestIdleStop(current)
+        }
+    }
+
+    func quit(_ usage: AppUsage) {
+        guard let app = NSRunningApplication(processIdentifier: usage.id), !app.isTerminated,
+              app.bundleURL?.resolvingSymlinksInPath().path == usage.app.bundlePath,
+              app.bundleIdentifier == usage.app.bundleIdentifier else {
+            actionMessage = "This app has already exited or changed. Refreshing the list."
+            refresh(); return
+        }
+        // Recheck at action time; the foreground app may have changed since the sample.
+        guard usage.id != ProcessInfo.processInfo.processIdentifier,
+              app.bundleIdentifier != "com.apple.finder",
+              usage.id != frontmostPID,
+              usage.id != NSWorkspace.shared.frontmostApplication?.processIdentifier else {
+            actionMessage = "Switch away from this app before requesting a quit."
+            return
+        }
+        guard let sample = usage.mainProcess else {
+            actionMessage = "Could not verify \(usage.app.name)'s process. Refreshing the list."
+            refresh(); return
+        }
+        beginQuit(sample: sample, target: .app(usage)) {
+            // An app can refuse normal termination; still allow the requested twenty-second grace period.
+            _ = app.terminate()
+            return 0
+        }
+    }
+
+    private func beginQuit(sample: ProcessSample, target: PendingQuit.Target, request: () -> Int32) {
+        let identity = ProcessIdentity(sample)
+        guard pendingQuits[identity] == nil else { return }
+        let actionID = UUID().uuidString
+        let status = sample.terminationStatus()
+        guard status == 0 else {
+            actionMessage = status == ESRCH ? "This process exited or changed. Refreshing the list."
+                : "Could not verify this process: \(String(cString: strerror(status)))."
+            recordHistoryEvent(HistoryEvent(kind: .actionRejected, message: actionMessage!,
+                identity: identity, actionID: actionID, result: status, outcome: .failed))
+            refresh(); return
+        }
+        let result = request()
+        completeQuitRequest(sample: sample, target: target, actionID: actionID, result: result)
+    }
+
+    private func completeQuitRequest(sample: ProcessSample, target: PendingQuit.Target, actionID: String, result: Int32) {
+        let identity = ProcessIdentity(sample)
+        let now = ProcessInfo.processInfo.systemUptime
+        recordHistoryEvent(HistoryEvent(kind: result == 0 ? .manualStopRequested : .actionRejected,
+            message: result == 0 ? "Manual quit requested." : "Manual quit rejected by the native activity/identity check.",
+            identity: identity, actionID: actionID, result: result,
+            previousFootprintBytes: sample.footprintBytes ?? sample.residentBytes))
+        guard result == 0 else {
+            actionMessage = result == ESRCH ? "This process exited or changed. Refreshing the list."
+                : "Could not request quit: \(String(cString: strerror(result)))."
+            if case .emulator = target {
+                switch result {
+                case ENOENT: actionMessage = "Emulator stop failed: adb is missing from this emulator's Android SDK."
+                case ETIMEDOUT: actionMessage = "Emulator stop failed: Android's shutdown command timed out."
+                case EBUSY: actionMessage = "Emulator stop canceled: its process, console port, or device identity could not be verified."
+                default: actionMessage = "Emulator stop failed: Android rejected the shutdown command (\(String(cString: strerror(result))))."
+                }
+            }
+            if case .localhost = target, result == EBUSY {
+                actionMessage = "Server stop canceled: this process no longer owns the listed listening ports."
+            }
+            refresh(); return
+        }
+        let pending = PendingQuit(attempt: QuitAttempt(sample: sample, now: now), target: target, actionID: actionID)
+        pendingQuits[identity] = pending
+        switch target {
+        case .emulator, .gradle:
+            actionMessage = "Waiting for \(pending.name) to stop."
+        case .process, .app, .localhost:
+            actionMessage = "Waiting for \(pending.name) to quit. Force quit after 20 seconds."
+        }
+        if quitTimer == nil {
+            let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
+                Task { @MainActor in self?.checkPendingQuits() }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            quitTimer = timer
+        }
+    }
+
+    private func checkPendingQuits() {
+        let now = ProcessInfo.processInfo.systemUptime
+        for identity in Array(pendingQuits.keys) {
+            guard var pending = pendingQuits[identity] else { continue }
+            let status = pending.attempt.sample.terminationStatus()
+            guard status == 0 || status == ESRCH else {
+                finishQuit(identity, message: "Could not verify \(pending.name): \(String(cString: strerror(status))). Quit canceled.", outcome: .failed)
+                continue
+            }
+            switch pending.attempt.advance(now: now, isRunning: status == 0) {
+            case .waiting: break
+            case .exited:
+                finishQuit(identity, message: "\(pending.name) \(pending.forceRequested ? "was force quit" : "exited").", outcome: .exited)
+            case .timedOut:
+                finishQuit(identity, message: "\(pending.name) is still running after force quit. Try Activity Monitor.", outcome: .unconfirmed)
+            case .forceStop:
+                // Protection can change while waiting. Never escalate to a newly protected process.
+                let protection: String?
+                var signalSample = pending.attempt.sample
+                switch pending.target {
+                case let .process(entry):
+                    guard let current = cleanupEntry(for: entry.sample) else {
+                        finishQuit(identity, message: "Force quit canceled for \(pending.name): cleanup safety or idle state changed.", outcome: .canceled)
+                        continue
+                    }
+                    signalSample = current.sample
+                    protection = protectionReason(for: current)
+                case let .app(usage): protection = protectionReason(for: usage)
+                case let .localhost(entry):
+                    guard canStopLocalhost(entry) else {
+                        finishQuit(identity, message: "Force quit canceled for \(pending.name): server is no longer available or is in use.", outcome: .canceled)
+                        continue
+                    }
+                    protection = nil
+                case .emulator, .gradle:
+                    finishQuit(identity, message: "\(pending.name) has not stopped after 20 seconds. Try Activity Monitor.", outcome: .unconfirmed)
+                    continue
+                }
+                guard protection == nil,
+                      identity.pid != NSWorkspace.shared.frontmostApplication?.processIdentifier else {
+                    finishQuit(identity, message: "Force quit canceled for \(pending.name): app is now in use or protected.", outcome: .canceled)
+                    continue
+                }
+                let result: Int32
+                switch pending.target {
+                case let .process(entry):
+                    // Use the latest observation and fresh daemon evidence for escalation.
+                    guard let current = cleanupEntry(for: entry.sample) else {
+                        finishQuit(identity, message: "Force quit canceled: cleanup state changed.", outcome: .canceled)
+                        continue
+                    }
+                    result = DevelopmentProcessBridge.requestIdleStop(current, force: true)
+                case .app: result = signalSample.requestStop(force: true)
+                case let .localhost(entry): result = entry.requestLocalhostStop(force: true)
+                case .emulator, .gradle: continue
+                }
+                recordHistoryEvent(HistoryEvent(kind: result == 0 ? .manualForceRequested : .actionRejected,
+                    message: result == 0 ? "Manual force quit requested." : "Force quit rejected by the native check.",
+                    identity: identity, actionID: pending.actionID, result: result))
+                if result == 0 {
+                    pending.forceRequested = true
+                    pendingQuits[identity] = pending
+                    actionMessage = "Force quit requested for \(pending.name). Waiting for exit…"
+                } else {
+                    finishQuit(identity, message: result == ESRCH ? "\(pending.name) exited or changed."
+                        : "Could not force quit \(pending.name): \(String(cString: strerror(result))).",
+                        outcome: result == ESRCH ? .exitedOrIdentityChanged : .failed)
+                }
+            }
+        }
+    }
+
+    private func finishQuit(_ identity: ProcessIdentity, message: String, outcome: HistoryEvent.Outcome) {
+        let pending = pendingQuits.removeValue(forKey: identity)
+        recordHistoryEvent(HistoryEvent(kind: .manualQuitFinished, message: message,
+            identity: identity, actionID: pending?.actionID, outcome: outcome))
+        if pendingQuits.isEmpty {
+            quitTimer?.invalidate()
+            quitTimer = nil
+        }
+        actionMessage = message
+        refresh()
+    }
+
+    func setLoginEnabled(_ enabled: Bool) {
+        do {
+            if enabled { try SMAppService.mainApp.register() }
+            else { try SMAppService.mainApp.unregister() }
+            loginEnabled = SMAppService.mainApp.status == .enabled
+            if SMAppService.mainApp.status == .requiresApproval {
+                actionMessage = "Allow RamCleaner in System Settings → General → Login Items."
+                SMAppService.openSystemSettingsLoginItems()
+            }
+        } catch {
+            actionMessage = "Could not change launch at login: \(error.localizedDescription)"
+            loginEnabled = SMAppService.mainApp.status == .enabled
+        }
+    }
+
+    func setAlertsEnabled(_ enabled: Bool) {
+        guard enabled else {
+            alertsEnabled = false
+            UserDefaults.standard.set(false, forKey: "pressureAlerts")
+            return
+        }
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { [weak self] granted, _ in
+            Task { @MainActor [weak self] in
+                self?.alertsEnabled = granted
+                UserDefaults.standard.set(granted, forKey: "pressureAlerts")
+                if !granted { self?.actionMessage = "Enable notifications for RamCleaner in System Settings." }
+            }
+        }
+    }
+
+    private func checkAlert(_ pressure: MemoryPressure) {
+        defer { previousPressure = pressure }
+        guard alertsEnabled, !isVisible, pressure == .warning || pressure == .critical,
+              pressure != previousPressure, Date().timeIntervalSince(lastAlert) > 600 else { return }
+        lastAlert = Date()
+        let content = UNMutableNotificationContent()
+        content.title = pressure.title
+        content.body = "Review unused apps in RamCleaner. Close unused editor windows or browser tabs, or save and quit an idle Blender scene."
+        content.sound = .default
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "memory-pressure", content: content, trigger: nil))
+    }
+
+    func openActivityMonitor() {
+        NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Utilities/Activity Monitor.app"))
+    }
+
+    func openChromePerformanceSettings() {
+        guard let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.google.Chrome"),
+              let settingsURL = URL(string: "chrome://settings/performance") else {
+            actionMessage = "Google Chrome is not installed."
+            return
+        }
+        NSWorkspace.shared.open([settingsURL], withApplicationAt: appURL, configuration: .init()) { [weak self] _, error in
+            if error != nil {
+                Task { @MainActor [weak self] in
+                    self?.actionMessage = "Open Chrome → Settings → Performance to enable Memory Saver."
+                }
+            }
+        }
+    }
+}

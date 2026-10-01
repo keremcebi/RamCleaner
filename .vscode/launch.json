@@ -1,0 +1,24 @@
+{
+    "configurations": [
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:RamCleaner}",
+            "name": "Debug RamCleaner",
+            "target": "RamCleaner",
+            "configuration": "debug",
+            "preLaunchTask": "swift: Build Debug RamCleaner"
+        },
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:RamCleaner}",
+            "name": "Release RamCleaner",
+            "target": "RamCleaner",
+            "configuration": "release",
+            "preLaunchTask": "swift: Build Release RamCleaner"
+        }
+    ]
+}

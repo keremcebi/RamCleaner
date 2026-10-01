@@ -1,0 +1,9 @@
+Generated using the built-in image_gen tool with transparent_background=true.
+
+Use case: logo-brand
+Asset type: production macOS application icon for RamCleaner.app, square 1024 by 1024 PNG.
+Primary request: create an original, polished logo for a lightweight native macOS RAM monitoring and cleanup utility called RamCleaner.
+Subject: one bold, simplified memory-chip emblem with a small integrated clean sparkle; the chip is the dominant silhouette, with only a few chunky pins and a simple clear center.
+Style/medium: refined modern macOS utility icon, precise geometry, softly rounded edges, restrained dimensional depth and subtle lighting, clean uncluttered finish, strong contrast and no fine circuitry.
+Composition/framing: one centered, front-facing emblem inside one rounded-square app-icon tile, evenly balanced generous internal padding. The tile fills approximately 88 percent of the square canvas, leaving transparent outer margins and transparent corners. No perspective tilt.
+Constraints: legible at 16, 32 and 128 pixels; calm trustworthy appearance; no letters, no text, no watermark, no extra objects, no multiple variants, no presentation board, no screenshot or device mockup. Actual transparent background outside the rounded-square tile.
