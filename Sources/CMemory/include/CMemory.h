@@ -9,6 +9,8 @@ typedef struct {
     uint64_t compressed;
     uint64_t wired;
     uint64_t cached;
+    uint64_t anonymous; // Pageable anonymous RAM, excluding reusable purgeable pages.
+    uint64_t free; // Truly free RAM, excluding speculative file cache.
     uint64_t swap_used;
     int swap_available;
     int pressure; // Kernel values: 1 normal, 2 warning, 4 critical; 0 unavailable.
@@ -17,6 +19,7 @@ typedef struct {
 typedef struct {
     int32_t pid;
     int32_t parent_pid;
+    uint32_t owner_uid;
     uint64_t resource_coalition_id; // Zero when unavailable.
     uint64_t resident_bytes;
     uint64_t footprint_bytes;
@@ -37,12 +40,20 @@ typedef struct {
 } rc_process;
 
 int rc_read_memory(rc_memory *result);
+// Boot carveout bytes reported by mach_memory_info, independently of process permissions.
+int rc_read_boot_reserved(uint64_t *bytes);
 // Sets used/cached from VM counters and result->total. Free includes speculative pages.
 void rc_set_memory_usage(rc_memory *result, uint64_t page_size, uint64_t free_pages,
                          uint64_t speculative_pages, uint64_t external_pages,
                          uint64_t purgeable_pages);
 // Returns a heap allocation to release with rc_free_processes. Only the current UID is sampled.
 rc_process *rc_read_processes(size_t *count);
+typedef struct {
+    size_t listed;
+    size_t unreadable; // Includes processes exiting during the scan.
+} rc_process_coverage;
+// Read-only memory inventory across UIDs. Ports/cwd are collected only for our UID.
+rc_process *rc_read_memory_processes(size_t *count, rc_process_coverage *coverage);
 void rc_free_processes(rc_process *processes);
 // On-demand inspection of one exact process. Arguments exclude its environment.
 // Caller frees *arguments with free(); metadata can be unavailable independently.

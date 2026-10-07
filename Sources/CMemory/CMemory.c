@@ -74,7 +74,7 @@ static void read_project(rc_process *entry) {
 void rc_set_memory_usage(rc_memory *result, uint64_t page_size, uint64_t free_pages,
                          uint64_t speculative_pages, uint64_t external_pages,
                          uint64_t purgeable_pages) {
-    result->used = result->cached = 0;
+    result->used = result->cached = result->free = 0;
     if (!page_size) return;
     uint64_t max_pages = result->total / page_size;
     uint64_t cached_pages = external_pages < max_pages ? external_pages : max_pages;
@@ -85,10 +85,39 @@ void rc_set_memory_usage(rc_memory *result, uint64_t page_size, uint64_t free_pa
     uint64_t truly_free_pages = free_pages > speculative_pages ? free_pages - speculative_pages : 0;
     if (truly_free_pages > max_pages) truly_free_pages = max_pages;
     uint64_t free_bytes = truly_free_pages * page_size;
+    result->free = free_bytes;
     uint64_t unavailable_bytes = result->total - result->cached;
     // Subtract reusable memory from installed RAM rather than summing pageable categories,
     // which omit reserved/unaccounted physical memory on some Macs.
     result->used = unavailable_bytes > free_bytes ? unavailable_bytes - free_bytes : 0;
+}
+
+int rc_read_boot_reserved(uint64_t *bytes) {
+    *bytes = 0;
+    mach_zone_name_array_t names = NULL;
+    mach_zone_info_array_t zones = NULL;
+    mach_memory_info_array_t memory = NULL;
+    mach_msg_type_number_t name_count = 0, zone_count = 0, memory_count = 0;
+    mach_port_t host = mach_host_self();
+    kern_return_t status = mach_memory_info(host, &names, &name_count, &zones, &zone_count,
+                                            &memory, &memory_count);
+    mach_port_deallocate(mach_task_self(), host);
+    int found = 0;
+    if (status == KERN_SUCCESS) {
+        // XNU names this counter even in the unprivileged, redacted report.
+        // https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/vm/vm_resident.c
+        for (mach_msg_type_number_t i = 0; i < memory_count; i++) {
+            if (strncmp(memory[i].name, "VM_KERN_COUNT_BOOT_STOLEN", sizeof(memory[i].name)) == 0) {
+                *bytes = memory[i].size;
+                found = 1;
+                break;
+            }
+        }
+    }
+    if (names) vm_deallocate(mach_task_self(), (vm_address_t)names, name_count * sizeof(*names));
+    if (zones) vm_deallocate(mach_task_self(), (vm_address_t)zones, zone_count * sizeof(*zones));
+    if (memory) vm_deallocate(mach_task_self(), (vm_address_t)memory, memory_count * sizeof(*memory));
+    return found;
 }
 
 int rc_read_memory(rc_memory *result) {
@@ -107,6 +136,8 @@ int rc_read_memory(rc_memory *result) {
                         vm.external_page_count, vm.purgeable_count);
     result->compressed = (uint64_t)vm.compressor_page_count * page_size;
     result->wired = (uint64_t)vm.wire_count * page_size;
+    result->anonymous = (uint64_t)(vm.internal_page_count > vm.purgeable_count
+        ? vm.internal_page_count - vm.purgeable_count : 0) * page_size;
     struct xsw_usage swap = {0};
     size = sizeof(swap);
     if (sysctlbyname("vm.swapusage", &swap, &size, NULL, 0) == 0) {
@@ -119,8 +150,9 @@ int rc_read_memory(rc_memory *result) {
     return 1;
 }
 
-rc_process *rc_read_processes(size_t *count) {
+static rc_process *read_processes(size_t *count, int all_users, rc_process_coverage *coverage) {
     *count = 0;
+    if (coverage) memset(coverage, 0, sizeof(*coverage));
     int bytes = proc_listpids(PROC_ALL_PIDS, 0, NULL, 0);
     if (bytes <= 0) return NULL;
     // Allow room for processes launched between the size query and the read.
@@ -130,22 +162,48 @@ rc_process *rc_read_processes(size_t *count) {
     int actual = proc_listpids(PROC_ALL_PIDS, 0, pids, capacity);
     if (actual <= 0) { free(pids); return NULL; }
     size_t pid_count = actual / sizeof(pid_t);
-    rc_process *results = calloc(pid_count, sizeof(rc_process));
+    // Most system PIDs are not owned by this user. Allocating a large, differently
+    // sized zeroed array for every scan leaves freed buffers in malloc's cache.
+    // Grow in fixed capacity classes only as readable processes are added.
+    size_t result_capacity = 32;
+    rc_process *results = malloc(result_capacity * sizeof(rc_process));
     if (!results) { free(pids); return NULL; }
     uid_t uid = getuid();
     // Reuse one FD buffer instead of populating allocator caches with hundreds of sizes.
     fd_scratch scratch = {0};
     for (size_t i = 0; i < pid_count; i++) {
         if (pids[i] <= 0) continue;
+        if (coverage) coverage->listed++;
         struct proc_bsdinfo bsd = {0};
-        if (proc_pidinfo(pids[i], PROC_PIDTBSDINFO, 0, &bsd, sizeof(bsd)) != sizeof(bsd)) continue;
-        if (bsd.pbi_uid != uid) continue;
+        if (proc_pidinfo(pids[i], PROC_PIDTBSDINFO, 0, &bsd, sizeof(bsd)) != sizeof(bsd)) {
+            if (coverage) coverage->unreadable++;
+            continue;
+        }
+        if (!all_users && bsd.pbi_uid != uid) continue;
         struct proc_taskinfo task = {0};
-        if (proc_pidinfo(pids[i], PROC_PIDTASKINFO, 0, &task, sizeof(task)) != sizeof(task)) continue;
+        if (proc_pidinfo(pids[i], PROC_PIDTASKINFO, 0, &task, sizeof(task)) != sizeof(task)) {
+            if (coverage) coverage->unreadable++;
+            continue;
+        }
+        if (*count == result_capacity) {
+            size_t next_capacity = result_capacity * 2;
+            rc_process *grown = realloc(results, next_capacity * sizeof(rc_process));
+            if (!grown) {
+                free(results);
+                free(pids);
+                free(scratch.entries);
+                *count = 0;
+                return NULL;
+            }
+            results = grown;
+            result_capacity = next_capacity;
+        }
         rc_process *entry = &results[(*count)++];
+        memset(entry, 0, sizeof(*entry));
         entry->pid = pids[i];
         entry->parent_pid = bsd.pbi_ppid;
-        entry->resource_coalition_id = resource_coalition_id(pids[i]);
+        entry->owner_uid = bsd.pbi_uid;
+        if (bsd.pbi_uid == uid) entry->resource_coalition_id = resource_coalition_id(pids[i]);
         entry->resident_bytes = task.pti_resident_size;
         struct rusage_info_v2 usage = {0};
         if (proc_pid_rusage(pids[i], RUSAGE_INFO_V2, (rusage_info_t *)&usage) == 0) {
@@ -161,12 +219,20 @@ rc_process *rc_read_processes(size_t *count) {
         const char *name = bsd.pbi_name[0] ? bsd.pbi_name : bsd.pbi_comm;
         strncpy(entry->name, name, sizeof(entry->name) - 1);
         proc_pidpath(pids[i], entry->path, sizeof(entry->path));
-        read_local_ports(entry, &scratch);
-        read_project(entry);
+        if (bsd.pbi_uid == uid) {
+            read_local_ports(entry, &scratch);
+            read_project(entry);
+        }
     }
     free(pids);
     free(scratch.entries);
     return results;
+}
+
+rc_process *rc_read_processes(size_t *count) { return read_processes(count, 0, NULL); }
+
+rc_process *rc_read_memory_processes(size_t *count, rc_process_coverage *coverage) {
+    return read_processes(count, 1, coverage);
 }
 
 void rc_free_processes(rc_process *processes) { free(processes); }

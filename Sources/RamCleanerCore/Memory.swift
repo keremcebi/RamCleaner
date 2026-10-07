@@ -1,5 +1,6 @@
 import Foundation
 import CMemory
+import Darwin
 
 public enum MemoryPressure: String, Codable, Sendable {
     case normal, warning, critical, unknown
@@ -32,7 +33,19 @@ public struct MemorySnapshot: Codable, Sendable {
     public let cached: UInt64
     public let swapUsed: UInt64?
     public let pressure: MemoryPressure
+    // Optional so archived snapshots from before system breakdowns remain readable.
+    public var anonymous: UInt64? = nil
+    public var free: UInt64? = nil
+    public var bootReserved: UInt64? = nil
+    // Boot allocations do not change during this boot. Avoid scanning kernel zones every refresh.
+    private static let sampledBootReserved: UInt64? = {
+        var bytes: UInt64 = 0
+        return rc_read_boot_reserved(&bytes) != 0 ? bytes : nil
+    }()
     public var fractionUsed: Double { total == 0 ? 0 : min(1, Double(used) / Double(total)) }
+    public var accounting: SystemMemoryAccounting? {
+        anonymous.flatMap { SystemMemoryAccounting(used: used, anonymous: $0, wired: wired, compressed: compressed, bootReserved: bootReserved) }
+    }
 
     public static func read() -> MemorySnapshot? {
         var value = rc_memory()
@@ -41,9 +54,48 @@ public struct MemorySnapshot: Codable, Sendable {
             date: Date(), total: value.total, used: value.used, compressed: value.compressed,
             wired: value.wired, cached: value.cached,
             swapUsed: value.swap_available != 0 ? value.swap_used : nil,
-            pressure: MemoryPressure(kernelValue: value.pressure)
+            pressure: MemoryPressure(kernelValue: value.pressure), anonymous: value.anonymous, free: value.free,
+            bootReserved: sampledBootReserved
         )
     }
+}
+
+/// Global physical categories from one VM reading, never added to process footprints.
+public struct SystemMemoryAccounting: Codable, Sendable {
+    public let anonymous: UInt64
+    public let wired: UInt64
+    public let compressed: UInt64
+    public let bootReserved: UInt64?
+    public let otherPhysical: UInt64
+    public let counterExcess: UInt64
+
+    public init?(used: UInt64, anonymous: UInt64, wired: UInt64, compressed: UInt64, bootReserved: UInt64? = nil) {
+        let (first, overflow1) = anonymous.addingReportingOverflow(wired)
+        let (second, overflow2) = first.addingReportingOverflow(compressed)
+        let (measured, overflow3) = second.addingReportingOverflow(bootReserved ?? 0)
+        guard !overflow1, !overflow2, !overflow3 else { return nil }
+        self.anonymous = anonymous
+        self.wired = wired
+        self.compressed = compressed
+        self.bootReserved = bootReserved
+        otherPhysical = used >= measured ? used - measured : 0
+        counterExcess = measured > used ? measured - used : 0
+    }
+
+    public var differenceTitle: String { counterExcess > 0 ? "Counter difference*" : "Other physical*" }
+    public var differenceText: String {
+        counterExcess > 0 ? "−" + MemoryFormatting.bytes(counterExcess) : MemoryFormatting.bytes(otherPhysical)
+    }
+    public static let explanation = "Anonymous, wired and compressed RAM come from system-wide VM counters, including all users. Anonymous excludes reusable purgeable pages. Boot reserved is memory allocated before kernel startup, measured with mach_memory_info and sampled once per launch. Other physical is the calculated difference between used RAM and the available measured categories; macOS does not expose its complete ownership. A negative counter difference means the counters exceeded the used estimate. Process footprints use different accounting and must not be added to these values."
+}
+
+public struct ProcessMemoryReading: Sendable {
+    public let samples: [ProcessSample]
+    public let listedCount: Int
+    public let unreadableCount: Int
+    public var userSamples: [ProcessSample] { samples.filter(\.isOwnedByCurrentUser) }
+    public var systemSamples: [ProcessSample] { samples.filter { !$0.isOwnedByCurrentUser } }
+    public var footprintFallbackCount: Int { samples.filter { $0.footprintBytes == nil }.count }
 }
 
 public struct ProcessSample: Codable, Sendable, Equatable {
@@ -63,13 +115,15 @@ public struct ProcessSample: Codable, Sendable, Equatable {
     public let cpuNanoseconds: UInt64?
     public let diskReadBytes: UInt64?
     public let diskWrittenBytes: UInt64?
+    public let ownerUID: UInt32?
+    public var isOwnedByCurrentUser: Bool { ownerUID.map { $0 == getuid() } ?? true }
 
     public init(pid: Int32, parentPID: Int32, residentBytes: UInt64, name: String, path: String,
                 startSeconds: UInt64 = 0, startMicroseconds: UInt64 = 0,
                 listeningPorts: [UInt16] = [], portsTruncated: Bool = false, project: String = "",
                 footprintBytes: UInt64? = nil, cpuNanoseconds: UInt64? = nil,
                 diskReadBytes: UInt64? = nil, diskWrittenBytes: UInt64? = nil,
-                resourceCoalitionID: UInt64? = nil, workingDirectory: String? = nil) {
+                resourceCoalitionID: UInt64? = nil, workingDirectory: String? = nil, ownerUID: UInt32? = nil) {
         self.pid = pid; self.parentPID = parentPID; self.residentBytes = residentBytes
         self.resourceCoalitionID = resourceCoalitionID
         self.name = name; self.path = path
@@ -80,12 +134,26 @@ public struct ProcessSample: Codable, Sendable, Equatable {
         self.cpuNanoseconds = cpuNanoseconds
         self.diskReadBytes = diskReadBytes
         self.diskWrittenBytes = diskWrittenBytes
+        self.ownerUID = ownerUID
     }
 
     public static func readAll() -> [ProcessSample]? {
         var count = 0
         guard let values = rc_read_processes(&count) else { return nil }
         defer { rc_free_processes(values) }
+        return decode(values, count: count)
+    }
+
+    public static func readMemoryProcesses() -> ProcessMemoryReading? {
+        var count = 0
+        var coverage = rc_process_coverage()
+        guard let values = rc_read_memory_processes(&count, &coverage) else { return nil }
+        defer { rc_free_processes(values) }
+        return ProcessMemoryReading(samples: decode(values, count: count),
+                                    listedCount: coverage.listed, unreadableCount: coverage.unreadable)
+    }
+
+    private static func decode(_ values: UnsafeMutablePointer<rc_process>, count: Int) -> [ProcessSample] {
         return (0..<count).map { index in
             var value = values[index]
             let name = withUnsafePointer(to: &value.name) {
@@ -112,7 +180,7 @@ public struct ProcessSample: Codable, Sendable, Equatable {
                                  diskReadBytes: value.activity_available != 0 ? value.disk_read_bytes : nil,
                                  diskWrittenBytes: value.activity_available != 0 ? value.disk_written_bytes : nil,
                                  resourceCoalitionID: value.resource_coalition_id == 0 ? nil : value.resource_coalition_id,
-                                 workingDirectory: cwd.isEmpty ? nil : cwd)
+                                 workingDirectory: cwd.isEmpty ? nil : cwd, ownerUID: value.owner_uid)
         }
     }
 

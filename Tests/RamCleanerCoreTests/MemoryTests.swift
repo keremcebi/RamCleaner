@@ -39,6 +39,52 @@ final class MemoryTests: XCTestCase {
         XCTAssertEqual(MemoryFormatting.bytes(949_800_141), "905.8 MB")
     }
 
+    func testSystemAccountingPreservesMeasuredCountersAndReconcilesPhysicalRemainder() throws {
+        let accounting = try XCTUnwrap(SystemMemoryAccounting(used: 4810, anonymous: 2200, wired: 1600, compressed: 370))
+        XCTAssertEqual(accounting.otherPhysical, 640)
+        XCTAssertEqual(accounting.counterExcess, 0)
+        XCTAssertEqual(accounting.anonymous + accounting.wired + accounting.compressed + accounting.otherPhysical, 4810)
+        let inconsistent = try XCTUnwrap(SystemMemoryAccounting(used: 100, anonymous: 80, wired: 40, compressed: 10))
+        XCTAssertEqual(inconsistent.anonymous, 80)
+        XCTAssertEqual(inconsistent.wired, 40)
+        XCTAssertEqual(inconsistent.compressed, 10)
+        XCTAssertEqual(inconsistent.otherPhysical, 0)
+        XCTAssertEqual(inconsistent.counterExcess, 30)
+        XCTAssertTrue(inconsistent.differenceText.hasPrefix("−"))
+        XCTAssertNil(SystemMemoryAccounting(used: 100, anonymous: UInt64.max, wired: 1, compressed: 0))
+        let withBoot = try XCTUnwrap(SystemMemoryAccounting(used: 4810, anonymous: 2200, wired: 1600, compressed: 370, bootReserved: 620))
+        XCTAssertEqual(withBoot.bootReserved, 620)
+        XCTAssertEqual(withBoot.otherPhysical, 20)
+        XCTAssertNil(SystemMemoryAccounting(used: 100, anonymous: UInt64.max, wired: 0, compressed: 0, bootReserved: 1))
+    }
+
+    func testOldArchivedMemoryAndProcessesDecodeWithoutInventingMeasurements() throws {
+        let memory = try JSONDecoder().decode(MemorySnapshot.self, from: Data(#"{"date":0,"total":100,"used":80,"compressed":10,"wired":20,"cached":15,"pressure":"normal"}"#.utf8))
+        XCTAssertNil(memory.anonymous)
+        XCTAssertNil(memory.free)
+        XCTAssertNil(memory.bootReserved)
+        XCTAssertNil(memory.accounting)
+        let process = ProcessSample(pid: 10, parentPID: 1, residentBytes: 10, name: "worker", path: "/tools/worker")
+        let archived = try JSONEncoder().encode(process)
+        let decoded = try JSONDecoder().decode(ProcessSample.self, from: archived)
+        XCTAssertNil(decoded.ownerUID)
+        XCTAssertTrue(decoded.isOwnedByCurrentUser)
+    }
+
+    func testLiveSystemInventoryReportsCoverageAndKeepsActionInventoryOwned() throws {
+        let reading = try XCTUnwrap(ProcessSample.readMemoryProcesses())
+        XCTAssertEqual(reading.samples.count + reading.unreadableCount, reading.listedCount)
+        XCTAssertTrue(reading.samples.contains { $0.pid == ProcessInfo.processInfo.processIdentifier })
+        XCTAssertTrue(reading.samples.allSatisfy { $0.ownerUID != nil })
+        XCTAssertTrue(reading.userSamples.allSatisfy(\.isOwnedByCurrentUser))
+        XCTAssertTrue(reading.systemSamples.allSatisfy { !$0.isOwnedByCurrentUser && $0.listeningPorts.isEmpty && $0.workingDirectory == nil })
+        XCTAssertTrue(try XCTUnwrap(ProcessSample.readAll()).allSatisfy(\.isOwnedByCurrentUser))
+        let memory = try XCTUnwrap(MemorySnapshot.read())
+        let accounting = try XCTUnwrap(memory.accounting)
+        XCTAssertEqual(accounting.anonymous + accounting.wired + accounting.compressed + (accounting.bootReserved ?? 0) + accounting.otherPhysical - accounting.counterExcess, memory.used)
+        XCTAssertNotNil(memory.free)
+    }
+
     private func app(_ pid: Int32, _ path: String, _ name: String = "App") -> AppIdentity {
         AppIdentity(pid: pid, name: name, bundlePath: path, bundleIdentifier: nil)
     }

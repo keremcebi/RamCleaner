@@ -17,8 +17,10 @@ final class MemoryMonitor {
     var historyStopping = false
     var snapshot: MemorySnapshot?
     private(set) var processMemoryHistory = ProcessMemoryHistory()
+    private(set) var memoryProcessReading: ProcessMemoryReading?
     var apps: [AppUsage] = []
     var processes: [ProcessEntry] = []
+    private var simulatorDevices: [SimulatorDevice] = []
     private var highMemoryEntries: [ProcessEntry] = []
     private let originInspector = ProcessOriginInspector()
     private(set) var processOrigins: [ProcessIdentity: ProcessOriginSummary] = [:]
@@ -53,7 +55,7 @@ final class MemoryMonitor {
     private var developmentStopRequests: Set<ProcessIdentity> = []
 
     private struct PendingQuit {
-        enum Target { case process(ProcessEntry), app(AppUsage), emulator(ProcessEntry), gradle(ProcessEntry), localhost(ProcessEntry) }
+        enum Target { case process(ProcessEntry), app(AppUsage), emulator(ProcessEntry), gradle(ProcessEntry), localhost(ProcessEntry), simulator(SimulatorDevice) }
         var attempt: QuitAttempt
         let target: Target
         var forceRequested = false
@@ -66,6 +68,7 @@ final class MemoryMonitor {
             case let .emulator(entry): return "Android emulator PID \(entry.id)"
             case let .gradle(entry): return "Gradle daemon PID \(entry.id)"
             case let .localhost(entry): return "Local server PID \(entry.id)"
+            case let .simulator(device): return "\(device.name) simulator"
             }
         }
     }
@@ -144,7 +147,8 @@ final class MemoryMonitor {
         Task {
             let result = await Task.detached(priority: .utility) {
                 let memory = MemorySnapshot.read()
-                let processes = ProcessSample.readAll()
+                let memoryProcesses = ProcessSample.readMemoryProcesses()
+                let processes = memoryProcesses?.userSamples
                 let usage = processes.map { AppGrouping.group(apps: identities, processes: $0) }
                 let webKit = processes.map { AppGrouping.unattributedWebKit(processes: $0, groups: usage ?? []) } ?? []
                 let entries = processes.map { AgentActivityBridge.applying(
@@ -159,18 +163,21 @@ final class MemoryMonitor {
                         }), samples: samples)
                 } ?? []
                 let origins = await originInspector.summaries(entries: highMemory, samples: processes ?? [], now: sampleUptime)
-                return (memory, usage, webKit, entries, processes, highMemory, origins)
+                let simulators = SimulatorDevice.read(samples: processes ?? [])
+                return (memory, usage, webKit, entries, processes, highMemory, origins, memoryProcesses, simulators)
             }.value
             isRefreshing = false
             // Keep the user's indicator active if their click queued another scan.
             isUserRefreshing = pendingUserRefresh
             acceptMemory(result.0)
             processReadFailed = result.1 == nil
+            memoryProcessReading = result.7
             processMemoryHistory.prune(now: sampleUptime)
             if let usage = result.1 {
-                processMemoryHistory.record(samples: result.4 ?? [], apps: identities, now: sampleUptime)
+                processMemoryHistory.record(samples: result.7?.samples ?? [], apps: identities, now: sampleUptime)
                 apps = usage
                 self.processes = result.3
+                simulatorDevices = result.8
                 highMemoryEntries = result.5
                 processOrigins = result.6
                 sharedWebKitBytes = result.2.reduce(0) { $0 + $1.residentBytes }
@@ -241,6 +248,39 @@ final class MemoryMonitor {
         guard !processReadFailed, let sampled = lastProcessSampleUptime,
               ProcessInfo.processInfo.systemUptime - sampled <= 30 else { return [] }
         return AgentHostSummary.group(entries: processes)
+    }
+
+    var manualSimulators: [SimulatorDevice] {
+        guard !processReadFailed, let sampled = lastProcessSampleUptime,
+              ProcessInfo.processInfo.systemUptime - sampled <= 30 else { return [] }
+        return simulatorDevices
+    }
+
+    func simulator(for entry: ProcessEntry) -> SimulatorDevice? {
+        manualSimulators.first { ProcessIdentity($0.root) == ProcessIdentity(entry.sample) }
+    }
+
+    func shutdownSimulator(_ device: SimulatorDevice) {
+        guard manualSimulators.contains(where: {
+            $0.id == device.id && $0.deviceSetPath == device.deviceSetPath &&
+                ProcessIdentity($0.root) == ProcessIdentity(device.root)
+        }) else {
+            actionMessage = "Simulator shutdown canceled: the device has stopped or changed."
+            refresh(); return
+        }
+        let identity = ProcessIdentity(device.root)
+        guard !isQuitting(device.root) else { return }
+        developmentStopRequests.insert(identity)
+        actionMessage = "Shutting down \(device.name) (\(device.runtime))…"
+        Task {
+            let result = await Task.detached(priority: .userInitiated) {
+                device.requestShutdown()
+            }.value
+            developmentStopRequests.remove(identity)
+            completeQuitRequest(sample: device.root, target: .simulator(device),
+                                actionID: UUID().uuidString, result: result)
+            onUpdate?()
+        }
     }
 
     var manualEmulators: [ProcessEntry] {
@@ -406,6 +446,14 @@ final class MemoryMonitor {
                 default: actionMessage = "Emulator stop failed: Android rejected the shutdown command (\(String(cString: strerror(result))))."
                 }
             }
+            if case .simulator = target {
+                switch result {
+                case ENOENT: actionMessage = "Simulator shutdown failed: Xcode command-line tools are unavailable."
+                case ETIMEDOUT: actionMessage = "Simulator shutdown timed out. Refresh to check the device."
+                case EBUSY: actionMessage = "Simulator shutdown canceled: its boot or device identity changed."
+                default: actionMessage = "Simulator shutdown failed: Xcode could not shut down the selected device."
+                }
+            }
             if case .localhost = target, result == EBUSY {
                 actionMessage = "Server stop canceled: this process no longer owns the listed listening ports."
             }
@@ -414,7 +462,7 @@ final class MemoryMonitor {
         let pending = PendingQuit(attempt: QuitAttempt(sample: sample, now: now), target: target, actionID: actionID)
         pendingQuits[identity] = pending
         switch target {
-        case .emulator, .gradle:
+        case .emulator, .gradle, .simulator:
             actionMessage = "Waiting for \(pending.name) to stop."
         case .process, .app, .localhost:
             actionMessage = "Waiting for \(pending.name) to quit. Force quit after 20 seconds."
@@ -462,7 +510,7 @@ final class MemoryMonitor {
                         continue
                     }
                     protection = nil
-                case .emulator, .gradle:
+                case .emulator, .gradle, .simulator:
                     finishQuit(identity, message: "\(pending.name) has not stopped after 20 seconds. Try Activity Monitor.", outcome: .unconfirmed)
                     continue
                 }
@@ -482,7 +530,7 @@ final class MemoryMonitor {
                     result = DevelopmentProcessBridge.requestIdleStop(current, force: true)
                 case .app: result = signalSample.requestStop(force: true)
                 case let .localhost(entry): result = entry.requestLocalhostStop(force: true)
-                case .emulator, .gradle: continue
+                case .emulator, .gradle, .simulator: continue
                 }
                 recordHistoryEvent(HistoryEvent(kind: result == 0 ? .manualForceRequested : .actionRejected,
                     message: result == 0 ? "Manual force quit requested." : "Force quit rejected by the native check.",

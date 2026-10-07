@@ -2,6 +2,18 @@ import XCTest
 @testable import RamCleanerCore
 
 final class ProcessMemoryHistoryTests: XCTestCase {
+    func testOtherUsersAreMeasuredSeparatelyAndCannotInfluenceAppOwnership() {
+        var history = ProcessMemoryHistory()
+        let owned = ProcessSample(pid: 10, parentPID: 1, residentBytes: 100, name: "codex", path: "/tools/codex")
+        let system = ProcessSample(pid: 11, parentPID: 10, residentBytes: 80, name: "service", path: "/sbin/service",
+                                   footprintBytes: 50, ownerUID: getuid() == 0 ? 1 : 0)
+        history.record(samples: [owned, system], now: 1)
+        let segments = history.bars(now: 1)[0].segments
+        XCTAssertEqual(segments.map(\.kind), [.aiAgents, .systemServices])
+        XCTAssertEqual(segments.map(\.bytes), [100, 50])
+        XCTAssertEqual(history.frames[0].totalBytes, 150)
+    }
+
     private func sample(_ pid: Int32, bytes: UInt64, footprint: UInt64? = nil,
                         start: UInt64 = 100, parentPID: Int32 = 1, name: String = "worker",
                         path: String? = nil, coalition: UInt64? = nil) -> ProcessSample {

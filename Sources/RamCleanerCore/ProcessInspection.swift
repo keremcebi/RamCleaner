@@ -253,7 +253,7 @@ public struct ProcessInspection: Codable, Sendable {
         return ProcessInspection(inspectedAt: Date(), process: process, ancestors: ancestors, gradle: gradle, notes: notes)
     }
 
-    fileprivate static func details(_ sample: ProcessSample) throws -> ProcessLaunchDetails {
+    static func details(_ sample: ProcessSample) throws -> ProcessLaunchDetails {
         var arguments: UnsafeMutablePointer<CChar>?
         var size = 0
         var cwd = [CChar](repeating: 0, count: 4096)

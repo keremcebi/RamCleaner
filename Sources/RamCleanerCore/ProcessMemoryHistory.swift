@@ -34,7 +34,7 @@ public struct ProcessMemoryFrame: Sendable {
 
 public struct ProcessMemorySegment: Sendable {
     public enum Kind: Hashable, Sendable {
-        case aiAgents, youTubeMusic, vscode, simulators, developmentTools, widgets, macOS, sharedWebKit
+        case aiAgents, youTubeMusic, vscode, simulators, developmentTools, widgets, macOS, sharedWebKit, systemServices
         case app(id: String, name: String)
         case developmentProject(path: String)
         case process(ProcessMemoryIdentity)
@@ -50,6 +50,7 @@ public struct ProcessMemorySegment: Sendable {
             case .developmentProject(let path): return "Dev · " + URL(fileURLWithPath: path).lastPathComponent
             case .widgets: return "Widgets & desktop"
             case .macOS: return "macOS background"
+            case .systemServices: return "System services"
             case .sharedWebKit: return "Shared WebKit"
             case .app(_, let name): return name
             case .process: return "Unattributed process"
@@ -69,6 +70,7 @@ public struct ProcessMemorySegment: Sendable {
             case .developmentProject(let path): return "05-development-" + path
             case .widgets: return "06-widgets"
             case .macOS: return "07-macos"
+            case .systemServices: return "07-system-services"
             case .sharedWebKit: return "08-webkit"
             case .process(let id): return "09-process-\(id.pid)-\(id.startSeconds)-\(id.startMicroseconds)"
             case .other: return "10-other"
@@ -76,7 +78,7 @@ public struct ProcessMemorySegment: Sendable {
         }
 
         fileprivate var alwaysVisible: Bool {
-            self == .aiAgents || self == .youTubeMusic || self == .vscode || self == .simulators
+            self == .aiAgents || self == .youTubeMusic || self == .vscode || self == .simulators || self == .systemServices
         }
     }
 
@@ -116,13 +118,13 @@ public struct ProcessMemoryHistory: Sendable {
         }
         prune(now: now)
         let uniqueSamples = Dictionary(samples.map { ($0.pid, $0) }, uniquingKeysWith: { first, _ in first }).values
-        let kinds = MemoryWorkloadGrouping.kinds(samples: Array(uniqueSamples), apps: apps)
+        let kinds = MemoryWorkloadGrouping.kinds(samples: uniqueSamples.filter(\.isOwnedByCurrentUser), apps: apps)
         let processes = uniqueSamples.map { sample -> ProcessMemoryUsage in
             let identity = ProcessMemoryIdentity(sample)
             let executable = sample.path.split(separator: "/").last.map(String.init) ?? sample.name
             names[identity] = executable.isEmpty ? sample.name : executable
             return ProcessMemoryUsage(identity: identity, bytes: sample.footprintBytes ?? sample.residentBytes,
-                                      kind: kinds[sample.pid] ?? .process(identity))
+                                      kind: sample.isOwnedByCurrentUser ? (kinds[sample.pid] ?? .process(identity)) : .systemServices)
         }.sorted {
             if $0.identity.pid != $1.identity.pid { return $0.identity.pid < $1.identity.pid }
             if $0.identity.startSeconds != $1.identity.startSeconds {

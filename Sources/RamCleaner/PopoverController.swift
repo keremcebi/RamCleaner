@@ -112,7 +112,7 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
     private var displayedProcesses: [ProcessEntry] {
         let candidates = displayedOpportunities.map(\.entry)
         let identities = Set(candidates.map { ProcessIdentity($0.sample) })
-        return candidates + (monitor.manualGradleDaemons + monitor.manualEmulators + monitor.manualLocalhosts)
+        return monitor.manualSimulators.map(\.entry) + candidates + (monitor.manualGradleDaemons + monitor.manualEmulators + monitor.manualLocalhosts)
             .filter { !identities.contains(ProcessIdentity($0.sample)) }
     }
 
@@ -240,8 +240,9 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
     func update() {
         guard isViewLoaded, !isTrackingAction else { return }
         memoryCard.snapshot = monitor.snapshot
+        memoryCard.processReading = monitor.memoryProcessReading
         memoryCard.processChart.update(history: monitor.processMemoryHistory,
-                                       now: ProcessInfo.processInfo.systemUptime)
+                                       now: ProcessInfo.processInfo.systemUptime, reading: monitor.memoryProcessReading)
         memoryCard.needsDisplay = true
         actionStatus.stringValue = monitor.actionMessage ?? monitor.error ?? ""
         actionStatus.toolTip = actionStatus.stringValue
@@ -289,7 +290,7 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
         let visible = ordered[start..<end]
         previousPage.isEnabled = pageIndex > 0
         nextPage.isEnabled = end < ordered.count
-        pageField.stringValue = ordered.isEmpty ? "No idle cleanup candidates" : "\(start + 1)–\(end) of \(ordered.count) processes"
+        pageField.stringValue = ordered.isEmpty ? "No idle cleanup candidates" : "\(start + 1)–\(end) of \(ordered.count) items"
         processRows = Array(visible)
     }
 
@@ -414,6 +415,10 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
             update()
             guard selectedSection == section, tabs.selectedSegment == section.rawValue,
                   preferredContentSize == normalSize else { return false }
+            if section == .memory {
+                view.layoutSubtreeIfNeeded()
+                guard memoryCard.validateDetails() else { return false }
+            }
             layoutContent(heightLimit: 320)
             view.layoutSubtreeIfNeeded()
             guard preferredContentSize.height == 320, view.bounds.height == 320,
@@ -571,6 +576,20 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
             guard table.numberOfRows == processRows.count else { return false }
             for entry in processRows {
                 guard ranked.first == entry.id else { return false }
+                if let device = monitor.simulator(for: entry) {
+                    guard let row = processRows.firstIndex(where: { $0.id == entry.id }),
+                          let cell = table.view(atColumn: 0, row: row, makeIfNecessary: true) as? AppRowView,
+                          cell.quitButton.title == "Shut down", !cell.quitButton.isHidden,
+                          cell.quitButton.isEnabled, cell.quitButton.menu == nil,
+                          cell.quitButton.simulator?.id == device.id,
+                          cell.quitButton.acceptsFirstMouse(for: nil),
+                          cell.memoryField.stringValue == MemoryFormatting.bytes(device.memoryBytes) else { return false }
+                    cell.quitButton.onTrackingChange?(true)
+                    update()
+                    let sameCell = table.view(atColumn: 0, row: row, makeIfNecessary: true) as? AppRowView
+                    cell.quitButton.onTrackingChange?(false)
+                    guard sameCell === cell else { return false }
+                }
                 ranked.removeFirst()
             }
             guard nextPage.isEnabled else { break }
@@ -660,6 +679,7 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
     }
 
     private func rowHeight(for entry: ProcessEntry, showsOrigin: Bool = false) -> CGFloat {
+        if !showsOrigin, monitor.simulator(for: entry) != nil { return AppRowView.idleRowHeight }
         let activity = activityText(for: entry)
         if showsOrigin {
             let origin = monitor.processOrigins[ProcessIdentity(entry.sample)] ?? .unavailable
@@ -711,6 +731,9 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
         let rows = tableView === highMemoryTable ? highMemoryRows : processRows
         guard rows.indices.contains(row) else { return nil }
         let entry = rows[row]
+        if tableView === table, let device = monitor.simulator(for: entry) {
+            return simulatorCell(device, in: tableView)
+        }
         let identifier = NSUserInterfaceItemIdentifier("app-row")
         let cell = (tableView.makeView(withIdentifier: identifier, owner: self) as? AppRowView) ?? AppRowView()
         cell.identifier = identifier
@@ -799,6 +822,43 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
         cell.setQuitting(monitor.isQuitting(entry.sample), name: entry.title)
         cell.needsLayout = true
         return cell
+    }
+
+    private func simulatorCell(_ device: SimulatorDevice, in tableView: NSTableView) -> AppRowView {
+        let identifier = NSUserInterfaceItemIdentifier("simulator-row")
+        let cell = (tableView.makeView(withIdentifier: identifier, owner: self) as? AppRowView) ?? AppRowView()
+        cell.identifier = identifier
+        cell.nameField.stringValue = "iOS Simulator · \(device.name)"
+        cell.nameField.toolTip = "\(device.name) · \(device.runtime)\n\(device.id)"
+        cell.detailField.stringValue = "\(device.processCount) processes"
+        cell.detailField.toolTip = "PID \(device.root.pid) and its runtime services"
+        cell.activityField.stringValue = "\(device.runtime) · Booted · manual shutdown"
+        cell.activityField.textColor = .secondaryLabelColor
+        cell.activityField.isHidden = false
+        cell.activityField.toolTip = "Shutdown ends apps and tests running inside this simulator."
+        cell.originField.isHidden = true
+        cell.memoryField.stringValue = MemoryFormatting.bytes(device.memoryBytes)
+        cell.memoryField.toolTip = "Total runtime process footprints, including compressed memory; resident memory is used when footprint is unavailable. Shared simulator host services are excluded."
+        cell.quitButton.entry = nil
+        cell.quitButton.simulator = device
+        cell.quitButton.title = "Shut down"
+        cell.quitButton.toolTip = "Shut down this simulator and its apps using Xcode. Device data is preserved."
+        cell.quitButton.menu = nil
+        cell.quitButton.target = self
+        cell.quitButton.action = #selector(shutdownSimulator(_:))
+        cell.quitButton.onTrackingChange = { [weak self] tracking in
+            self?.isTrackingAction = tracking
+            if !tracking { self?.update() }
+        }
+        cell.quitButton.isHidden = false
+        cell.setQuitting(monitor.isQuitting(device.root), name: device.name)
+        cell.needsLayout = true
+        return cell
+    }
+
+    @objc private func shutdownSimulator(_ sender: AppQuitButton) {
+        guard let device = sender.simulator else { return }
+        monitor.shutdownSimulator(device)
     }
 
     @objc private func refresh() { monitor.refresh(userInitiated: true) }
@@ -1054,6 +1114,7 @@ private final class AgentRowView: NSTableCellView {
 
 private final class AppQuitButton: NSButton {
     var entry: ProcessEntry?
+    var simulator: SimulatorDevice?
     var onTrackingChange: ((Bool) -> Void)?
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func mouseDown(with event: NSEvent) {
@@ -1118,7 +1179,7 @@ private final class AppRowView: NSTableCellView {
         // Native table styles inset cells; place actions relative to the actual cell width.
         let right = bounds.width
         let titleY = bounds.height - Self.singleRowHeight + 5
-        let buttonWidth: CGFloat = quitButton.title == "Stop emulator" ? 94 : (["Stop Gradle", "Stop server"].contains(quitButton.title) ? 84 : 52)
+        let buttonWidth: CGFloat = quitButton.title == "Stop emulator" ? 94 : (["Stop Gradle", "Stop server", "Shut down"].contains(quitButton.title) ? 84 : 52)
         let quitWidth: CGFloat = quitButton.isHidden && quitSpinner.isHidden ? 0 : buttonWidth + 10
         let actionWidth: CGFloat = quitWidth
         let memoryRight = right - actionWidth - 4
@@ -1139,11 +1200,23 @@ private final class AppRowView: NSTableCellView {
 }
 
 private final class MemoryCardView: FlippedView {
-    var snapshot: MemorySnapshot?
+    var snapshot: MemorySnapshot? { didSet { detailsButton.isEnabled = snapshot != nil } }
+    var processReading: ProcessMemoryReading?
     let processChart = ProcessMemoryChart()
+    private let detailsButton = NSButton(title: "Memory details ›", target: nil, action: nil)
+    private var detailsPopover: NSPopover?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
+        detailsButton.target = self
+        detailsButton.action = #selector(showDetails)
+        detailsButton.bezelStyle = .inline
+        detailsButton.isBordered = false
+        detailsButton.alignment = .right
+        detailsButton.font = .systemFont(ofSize: 10)
+        detailsButton.isEnabled = false
+        detailsButton.toolTip = "Show the measured RAM breakdown and process coverage."
+        addSubview(detailsButton)
         processChart.frame = NSRect(x: 14, y: 138, width: frameRect.width - 28, height: ProcessMemoryChart.preferredHeight)
         processChart.autoresizingMask = [.width]
         addSubview(processChart)
@@ -1152,9 +1225,29 @@ private final class MemoryCardView: FlippedView {
 
     override func layout() {
         super.layout()
+        detailsButton.frame = NSRect(x: bounds.width - 132, y: 53, width: 118, height: 22)
         let chartHeight = max(0, bounds.height - 152)
         processChart.isHidden = chartHeight < 150
         processChart.frame = NSRect(x: 14, y: 138, width: bounds.width - 28, height: chartHeight)
+    }
+
+    @objc private func showDetails() {
+        guard let snapshot else { return }
+        detailsPopover?.close()
+        let popover = NSPopover()
+        popover.behavior = .semitransient
+        popover.contentViewController = MemoryDetailsController(snapshot: snapshot, reading: processReading)
+        detailsPopover = popover
+        if window != nil { popover.show(relativeTo: detailsButton.bounds, of: detailsButton, preferredEdge: .maxY) }
+    }
+
+    /// Exercise the native details action in the existing UI smoke check.
+    func validateDetails() -> Bool {
+        guard snapshot != nil, bounds.contains(detailsButton.frame), detailsButton.isEnabled else { return false }
+        detailsButton.performClick(nil)
+        defer { detailsPopover?.close() }
+        guard let controller = detailsPopover?.contentViewController as? MemoryDetailsController else { return false }
+        return controller.view.subviews.allSatisfy { controller.view.bounds.contains($0.frame) }
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -1167,28 +1260,98 @@ private final class MemoryCardView: FlippedView {
         text("\(Int(value.fractionUsed * 100))% used", x: bounds.width - 83, y: 14, size: 11, color: .secondaryLabelColor)
         text("\(MemoryFormatting.bytes(value.used))", x: 14, y: 40, size: 30, weight: .semibold)
         text("of \(MemoryFormatting.bytes(value.total))", x: 158, y: 56, size: 13, color: .secondaryLabelColor)
-        text("estimated", x: bounds.width - 72, y: 59, size: 10, color: .secondaryLabelColor)
         NSColor.labelColor.withAlphaComponent(0.08).setFill()
         let barWidth = bounds.width - 28
         NSBezierPath(roundedRect: NSRect(x: 14, y: 87, width: barWidth, height: 6), xRadius: 3, yRadius: 3).fill()
         value.pressure.color.setFill()
         NSBezierPath(roundedRect: NSRect(x: 14, y: 87, width: barWidth * value.fractionUsed, height: 6), xRadius: 3, yRadius: 3).fill()
-        let metrics: [(String, String, CGFloat)] = [
-            ("Compressed", MemoryFormatting.bytes(value.compressed), 14),
-            ("Swap", value.swapUsed.map(MemoryFormatting.bytes) ?? "Unavailable", 14 + barWidth / 3),
-            ("File cache", MemoryFormatting.bytes(value.cached), 14 + barWidth * 2 / 3),
+        let metrics: [(String, String)] = [
+            ("Compressed", MemoryFormatting.bytes(value.compressed)),
+            ("Swap", value.swapUsed.map(MemoryFormatting.bytes) ?? "Unavailable"),
+            ("File cache", MemoryFormatting.bytes(value.cached)),
         ]
-        for (name, amount, x) in metrics {
+        for (index, metric) in metrics.enumerated() {
+            let (name, amount) = metric
+            let x: CGFloat = 14 + CGFloat(index) * barWidth / 3
             let nameWidth = ceil((name as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 10)]).width)
             text(name, x: x, y: 111, size: 10, color: .secondaryLabelColor)
             text(amount, x: x + nameWidth + 6, y: 108, size: 12, weight: .medium)
         }
-        setAccessibilityElement(true)
-        setAccessibilityLabel("\(value.pressure.title). \(MemoryFormatting.bytes(value.used)) of \(MemoryFormatting.bytes(value.total)) used, estimated. Compressed \(MemoryFormatting.bytes(value.compressed)). Swap \(value.swapUsed.map(MemoryFormatting.bytes) ?? "unavailable").")
+        toolTip = "Estimated system RAM used. Open Memory details for the full breakdown."
+        setAccessibilityElement(false)
+        setAccessibilityRole(.group)
+        setAccessibilityLabel("\(value.pressure.title). \(MemoryFormatting.bytes(value.used)) of \(MemoryFormatting.bytes(value.total)) used, estimated. " + metrics.map { $0.0 + " " + $0.1 }.joined(separator: ". ") + ". Open Memory details for the system breakdown.")
     }
 
     private func text(_ value: String, x: CGFloat, y: CGFloat, size: CGFloat = 12,
                       weight: NSFont.Weight = .regular, color: NSColor = .labelColor) {
         (value as NSString).draw(at: NSPoint(x: x, y: y), withAttributes: [.font: NSFont.systemFont(ofSize: size, weight: weight), .foregroundColor: color])
+    }
+}
+
+private final class MemoryDetailsController: NSViewController {
+    private let snapshot: MemorySnapshot
+    private let reading: ProcessMemoryReading?
+
+    init(snapshot: MemorySnapshot, reading: ProcessMemoryReading?) {
+        self.snapshot = snapshot
+        self.reading = reading
+        super.init(nibName: nil, bundle: nil)
+    }
+    required init?(coder: NSCoder) { fatalError("Programmatic UI") }
+
+    override func loadView() {
+        view = FlippedView(frame: NSRect(x: 0, y: 0, width: 360, height: 414))
+        preferredContentSize = view.frame.size
+        let title = label("Memory details", size: 14, weight: .semibold)
+        title.frame = NSRect(x: 16, y: 14, width: 328, height: 22)
+        view.addSubview(title)
+        let accounting = snapshot.accounting
+        let negative = (accounting?.counterExcess ?? 0) > 0
+        let metrics: [(String, UInt64?, Bool)] = [
+            ("Used RAM (estimated)", snapshot.used, false),
+            ("Apps & services (anonymous)", snapshot.anonymous, false),
+            ("System (wired)", snapshot.wired, false),
+            ("Compressed", snapshot.compressed, false),
+            ("Boot reserved", snapshot.bootReserved, false),
+            (negative ? "Counter difference*" : "Other physical*",
+             negative ? accounting?.counterExcess : accounting?.otherPhysical, negative),
+            ("File cache", snapshot.cached, false),
+            ("Free", snapshot.free, false),
+            ("Swap", snapshot.swapUsed, false),
+        ]
+        for (index, metric) in metrics.enumerated() {
+            let (name, bytes, negative) = metric
+            let y: CGFloat = 49 + CGFloat(index) * 24 + (index >= 6 ? 12 : 0)
+            let nameField = label(name, size: 11, color: .secondaryLabelColor)
+            nameField.frame = NSRect(x: 16, y: y, width: 216, height: 18)
+            let amount = bytes.map { (negative ? "−" : "") + MemoryFormatting.bytes($0) } ?? "Unavailable"
+            let amountField = label(amount, size: 11, weight: index == 0 ? .semibold : .regular)
+            amountField.alignment = .right
+            amountField.frame = NSRect(x: 232, y: y, width: 112, height: 18)
+            let exact = bytes.map { (negative ? "−" : "") + "\($0) bytes" } ?? "Measurement unavailable"
+            nameField.toolTip = exact
+            amountField.toolTip = exact
+            amountField.setAccessibilityLabel(name + ": " + amount + ", " + exact)
+            view.addSubview(nameField)
+            view.addSubview(amountField)
+        }
+        let explanation = NSTextField(wrappingLabelWithString: "*Calculated remainder after the measured categories. Complete ownership is unavailable. Hover a value for exact bytes.")
+        explanation.font = .systemFont(ofSize: 10)
+        explanation.textColor = .secondaryLabelColor
+        explanation.frame = NSRect(x: 16, y: 291, width: 328, height: 42)
+        explanation.toolTip = SystemMemoryAccounting.explanation
+        view.addSubview(explanation)
+        let coverage: String
+        if let reading {
+            coverage = "Processes: \(reading.samples.count) of \(reading.listedCount) readable\n\(reading.unreadableCount) unreadable or exited · \(reading.footprintFallbackCount) resident fallbacks"
+        } else {
+            coverage = "Process inventory unavailable"
+        }
+        let coverageField = NSTextField(wrappingLabelWithString: coverage + "\nProcess totals use different accounting from system RAM.")
+        coverageField.font = .systemFont(ofSize: 10)
+        coverageField.textColor = .secondaryLabelColor
+        coverageField.frame = NSRect(x: 16, y: 348, width: 328, height: 50)
+        view.addSubview(coverageField)
     }
 }

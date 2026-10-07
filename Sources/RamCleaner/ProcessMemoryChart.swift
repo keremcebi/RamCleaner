@@ -10,16 +10,22 @@ final class ProcessMemoryChart: NSView {
     private var bars: [ProcessMemoryBar] = []
     private var legendButtons: [NSButton] = []
     private var detailPopover: NSPopover?
+    private var coverageText = ""
     private var plot: NSRect {
         NSRect(x: 42, y: 28, width: max(1, bounds.width - 42), height: max(1, bounds.height - 134))
     }
     private var maximum: Double { max(1_048_576, bars.map(\.totalBytes).max() ?? 0) }
     private var latestSegments: [ProcessMemorySegment] { bars.last?.segments.filter { $0.bytes > 0 } ?? [] }
 
-    func update(history: ProcessMemoryHistory, now: TimeInterval) {
+    func update(history: ProcessMemoryHistory, now: TimeInterval, reading: ProcessMemoryReading? = nil) {
         self.history = history
         self.now = now
         bars = history.bars(now: now)
+        if let reading {
+            coverageText = "\(reading.samples.count) readable / \(reading.listedCount) listed · \(reading.unreadableCount) unreadable or exited · \(reading.footprintFallbackCount) resident fallbacks"
+        } else {
+            coverageText = "Process inventory unavailable; showing the last measurement"
+        }
         while legendButtons.count < latestSegments.count {
             let button = MemoryLegendButton(title: "", target: self, action: #selector(showLegendGroup(_:)))
             button.bezelStyle = .inline
@@ -44,7 +50,7 @@ final class ProcessMemoryChart: NSView {
         needsDisplay = true
         setAccessibilityElement(false)
         setAccessibilityRole(.group)
-        setAccessibilityLabel("App and process memory over the last 120 seconds. Groups keep a fixed stack order and stable colors. Click a segment or a legend entry to inspect its processes. Gaps use the last measurement.")
+        setAccessibilityLabel("Readable app and system process footprints over the last 120 seconds. \(coverageText). Process footprints differ from total physical RAM. Click a segment or a legend entry to inspect its processes. Gaps use the last measurement.")
     }
 
     override func layout() {
@@ -67,6 +73,7 @@ final class ProcessMemoryChart: NSView {
         case .developmentTools: return .systemGreen
         case .widgets: return .systemPink
         case .macOS: return .systemTeal
+        case .systemServices: return .systemBrown
         case .sharedWebKit: return .systemIndigo
         case .other: return .systemGray
         case .app, .process, .developmentProject:
@@ -84,7 +91,8 @@ final class ProcessMemoryChart: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        drawText("App & process memory · last 120 seconds", x: 0, y: 0, size: 11, weight: .medium)
+        let total = bars.last.map { MemoryFormatting.bytes(UInt64($0.totalBytes)) } ?? "Unavailable"
+        drawText("Apps & processes · \(total) · last 120 seconds", x: 0, y: 0, size: 11, weight: .medium)
         let peak = maximum
         for fraction in [0.0, 0.5, 1.0] {
             let y = plot.maxY - CGFloat(fraction) * plot.height
@@ -122,7 +130,7 @@ final class ProcessMemoryChart: NSView {
             color(for: segment).setFill()
             NSBezierPath(roundedRect: NSRect(x: x, y: y + 5, width: 7, height: 7), xRadius: 2, yRadius: 2).fill()
         }
-        drawText("Click a group to see its processes", x: 0, y: bounds.height - 13, size: 9)
+        drawText("App totals can differ from RAM used · click a group for details", x: 0, y: bounds.height - 13, size: 9)
     }
 
     private func drawSegmentLabels(for frame: ProcessMemoryBar, peak: Double) {
@@ -175,7 +183,7 @@ final class ProcessMemoryChart: NSView {
     @objc func view(_ view: NSView, stringForToolTip tag: NSView.ToolTipTag, point: NSPoint,
                     userData: UnsafeMutableRawPointer?) -> String {
         if let (frame, segment) = hit(at: point) { return summary(for: segment, sampleTime: frame.sampleTime) }
-        return "Includes readable processes owned by your user. Process footprints differ from total system RAM.\nClick a colored segment or a legend entry to see its processes."
+        return "Includes readable processes across all users, including root/system services. \(coverageText).\nProcess footprints differ from physical RAM; do not add them to wired/compressed RAM.\nClick a colored segment or a legend entry to see its processes."
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -325,7 +333,7 @@ private final class MemoryGroupDetailController: NSViewController, NSTableViewDa
         scroll.autohidesScrollers = true
         scroll.documentView = table
         view.addSubview(scroll)
-        let footnote = NSTextField(labelWithString: "Snapshot of readable user processes · footprint, or resident fallback")
+        let footnote = NSTextField(labelWithString: "Readable processes · footprint, or resident fallback · read-only breakdown")
         footnote.font = .systemFont(ofSize: 9)
         footnote.textColor = .secondaryLabelColor
         footnote.frame = NSRect(x: 14, y: 10, width: 422, height: 14)

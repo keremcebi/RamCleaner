@@ -259,7 +259,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                         self.releasePanel()
                         let closedAt = Date()
                         DispatchQueue.main.asyncAfter(deadline: .now() + 14) {
-                            guard let updated = self.monitor.lastAppUpdate, updated.timeIntervalSince(closedAt) >= 10 else {
+                            // The timer starts during the close callback, just before
+                            // closedAt. Allow timestamp tolerance around its second tick.
+                            guard let updated = self.monitor.lastAppUpdate, updated.timeIntervalSince(closedAt) >= 9 else {
                                 fputs("Process monitoring stopped while the panel was closed.\n", stderr)
                                 exit(1)
                             }
@@ -299,6 +301,8 @@ if let index = CommandLine.arguments.firstIndex(of: "--inspect-process") {
 } else if CommandLine.arguments.contains("--snapshot") {
     struct Diagnostic: Encodable {
         let memory: MemorySnapshot
+        let memoryAccounting: SystemMemoryAccounting?
+        let memoryProcessCoverage: MemoryProcessDiagnostic
         let apps: [AppDiagnostic]
         let readableProcesses: Int
         let sharedWebKitResidentBytes: UInt64
@@ -306,6 +310,15 @@ if let index = CommandLine.arguments.firstIndex(of: "--inspect-process") {
         let processes: [ProcessEntry]
         let highMemoryProcesses: [ProcessEntry]
         let highMemoryOrigins: [OriginDiagnostic]
+    }
+    struct MemoryProcessDiagnostic: Encodable {
+        let listed: Int
+        let readable: Int
+        let unreadableOrExited: Int
+        let residentFallbacks: Int
+        let userFootprintBytes: UInt64
+        let systemFootprintBytes: UInt64
+        let systemProcesses: [ProcessSample]
     }
     struct OriginDiagnostic: Encodable {
         let pid: Int32
@@ -318,16 +331,22 @@ if let index = CommandLine.arguments.firstIndex(of: "--inspect-process") {
         let residentBytes: UInt64
         let processCount: Int
     }
-    guard let memory = MemorySnapshot.read(), let processes = ProcessSample.readAll() else {
+    guard let memory = MemorySnapshot.read(), let reading = ProcessSample.readMemoryProcesses() else {
         fputs("Unable to read memory or processes.\n", stderr)
         exit(1)
     }
+    let processes = reading.userSamples
     let groups = AppGrouping.group(apps: MemoryMonitor.runningApps(), processes: processes)
     let webKit = AppGrouping.unattributedWebKit(processes: processes, groups: groups)
     let highMemory = AgentActivityBridge.applying(
         to: BlenderActivityBridge.applying(to: ProcessInventory.highMemoryEntries(processes: processes)), samples: processes)
     let origins = ProcessOriginInspector.inspect(entries: highMemory, samples: processes)
-    let diagnostic = Diagnostic(memory: memory, apps: groups.map {
+    let diagnostic = Diagnostic(memory: memory, memoryAccounting: memory.accounting,
+        memoryProcessCoverage: MemoryProcessDiagnostic(listed: reading.listedCount, readable: reading.samples.count,
+            unreadableOrExited: reading.unreadableCount, residentFallbacks: reading.footprintFallbackCount,
+            userFootprintBytes: reading.userSamples.reduce(0) { $0 + ($1.footprintBytes ?? $1.residentBytes) },
+            systemFootprintBytes: reading.systemSamples.reduce(0) { $0 + ($1.footprintBytes ?? $1.residentBytes) },
+            systemProcesses: reading.systemSamples), apps: groups.map {
         AppDiagnostic(name: $0.app.name, pid: $0.id, residentBytes: $0.residentBytes, processCount: $0.processCount)
     }, readableProcesses: processes.count,
        sharedWebKitResidentBytes: webKit.reduce(0) { $0 + $1.residentBytes }, sharedWebKitProcessCount: webKit.count,
