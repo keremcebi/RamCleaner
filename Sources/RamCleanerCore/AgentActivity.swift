@@ -170,6 +170,14 @@ public struct AgentHostSummary: Sendable {
         activity.chats.filter { ($0.idleSeconds(now: now) ?? 0) >= 120 }
     }
 
+    /// Finished chats idle for at least `minimumIdleSeconds` that the bridge can stop individually.
+    public func stoppableIdleChats(minimumIdleSeconds: TimeInterval, now: TimeInterval) -> [AgentChat] {
+        activity.chats.filter { chat in
+            guard let idle = chat.idleSeconds(now: now) else { return false }
+            return idle >= minimumIdleSeconds && activity.canStop(chat)
+        }
+    }
+
     public static func group(entries: [ProcessEntry], now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> [AgentHostSummary] {
         let roots = entries.filter { $0.agentActivity?.hostPID == $0.id }
         return roots.compactMap { root in

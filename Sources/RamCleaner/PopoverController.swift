@@ -94,6 +94,9 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
     private var agentRows: [AgentChatRow] = []
     private var stoppingChats: Set<String> = []
     private var lastAgentStopResult: AgentChatStopper.Result?
+    private let stopIdleChatsButton = NSButton(title: "Stop idle 10m+", target: nil, action: nil)
+    private var idleChatStopTargets: [AgentChatRow] = []
+    private static let idleChatStopMinimumSeconds: TimeInterval = 600
     var agentStopDidSucceed: Bool? { lastAgentStopResult?.ok }
     private let refreshButton = NSButton()
     private let refreshSpinner = NSProgressIndicator()
@@ -162,6 +165,11 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
         configureTable(agentTable, in: agentScroll)
         content.addSubview(agentScroll)
         content.addSubview(agentStatus)
+        stopIdleChatsButton.bezelStyle = .rounded
+        stopIdleChatsButton.controlSize = .small
+        stopIdleChatsButton.target = self
+        stopIdleChatsButton.action = #selector(stopIdleAgentChats)
+        content.addSubview(stopIdleChatsButton)
         add(highMemoryHeading, NSRect(x: 20, y: 253, width: PopoverLayout.contentWidth, height: 26))
         configureTable(highMemoryTable, in: highMemoryScroll)
         content.addSubview(highMemoryScroll)
@@ -332,7 +340,11 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
             memoryCard.needsLayout = true
         case .chats:
             agentHeading.isHidden = false
-            agentHeading.frame = NSRect(x: 20, y: 0, width: PopoverLayout.contentWidth, height: 26)
+            let stopIdleWidth: CGFloat = 170
+            agentHeading.frame = NSRect(x: 20, y: 0, width: PopoverLayout.contentWidth - stopIdleWidth - 8, height: 26)
+            stopIdleChatsButton.isHidden = agentRows.isEmpty
+            stopIdleChatsButton.frame = NSRect(x: 16 + PopoverLayout.contentWidth - stopIdleWidth, y: 1,
+                                               width: stopIdleWidth, height: 24)
             agentStatus.isHidden = agentStatus.stringValue.isEmpty
             let statusHeight: CGFloat = agentStatus.isHidden ? 0 : 24
             agentStatus.frame = NSRect(x: 20, y: bodyHeight - 20, width: PopoverLayout.contentWidth, height: 16)
@@ -636,6 +648,44 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
                 return left != right ? left : $0.id < $1.id
             }
             return chats.isEmpty ? [AgentChatRow(host: host, chat: nil)] : chats.map { AgentChatRow(host: host, chat: $0) }
+        }
+        idleChatStopTargets = hosts.flatMap { host in
+            host.stoppableIdleChats(minimumIdleSeconds: Self.idleChatStopMinimumSeconds, now: now)
+                .map { AgentChatRow(host: host, chat: $0) }
+        }.filter { !stoppingChats.contains($0.key) }
+        let count = idleChatStopTargets.count
+        stopIdleChatsButton.title = count > 0 ? "Stop idle 10m+ (\(count))" : "Stop idle 10m+"
+        stopIdleChatsButton.isEnabled = count > 0
+        stopIdleChatsButton.toolTip = count > 0
+            ? "Stop \(count) chat\(count == 1 ? "" : "s") finished and inactive for 10+ minutes."
+            : "No stoppable chats have been finished and inactive for 10+ minutes."
+    }
+
+    @objc private func stopIdleAgentChats() {
+        let targets = idleChatStopTargets
+        guard !targets.isEmpty else { return }
+        let rows = targets.filter { stoppingChats.insert($0.key).inserted }
+        guard !rows.isEmpty else { return }
+        lastAgentStopResult = nil
+        agentStatus.stringValue = "Stopping \(rows.count) idle chat\(rows.count == 1 ? "" : "s")…"
+        agentStatus.textColor = .secondaryLabelColor
+        update()
+        Task {
+            let results = await Task.detached(priority: .userInitiated) {
+                rows.compactMap { row in row.chat.map { AgentChatStopper.stop(host: row.host, chat: $0) } }
+            }.value
+            rows.forEach { stoppingChats.remove($0.key) }
+            let stopped = results.filter(\.ok).count
+            let failure = results.first { !$0.ok }?.message
+            let message = failure.map { "Stopped \(stopped) of \(rows.count) idle chats. \($0)" }
+                ?? "Stopped \(stopped) idle chat\(stopped == 1 ? "" : "s")."
+            let result = AgentChatStopper.Result(ok: failure == nil, message: message)
+            lastAgentStopResult = result
+            agentStatus.stringValue = message
+            agentStatus.toolTip = message
+            agentStatus.textColor = result.ok ? .secondaryLabelColor : .systemRed
+            update()
+            monitor.refresh()
         }
     }
 

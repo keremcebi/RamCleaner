@@ -73,6 +73,21 @@ final class AgentActivityTests: XCTestCase {
         }
     }
 
+    func testStoppableIdleChatsRequireFinishedStateIdleTimeAndControl() throws {
+        try withReport { directory, url in
+            try write(url, overrides: ["controlToken": String(repeating: "a", count: 32), "chats": [
+                ["id": "old", "state": "finished", "stateSinceUptime": 0, "canStop": true],
+                ["id": "recent", "state": "finished", "stateSinceUptime": 300, "canStop": true],
+                ["id": "observer", "state": "finished", "stateSinceUptime": 0],
+                ["id": "waiting", "state": "waitingForInput", "stateSinceUptime": 0, "canStop": true]]])
+            let entries = AgentActivityBridge.applying(to: ProcessInventory.entries(processes: [sample()]),
+                samples: [sample()], directory: directory, now: 600)
+            let host = try XCTUnwrap(AgentHostSummary.group(entries: entries, now: 600).first)
+            XCTAssertEqual(host.stoppableIdleChats(minimumIdleSeconds: 600, now: 600).map(\.id), ["old"])
+            XCTAssertEqual(host.stoppableIdleChats(minimumIdleSeconds: 300, now: 600).map(\.id), ["old", "recent"])
+        }
+    }
+
     func testStaleFutureRecycledAndMalformedReportsAreUnknown() throws {
         try withReport { directory, url in
             XCTAssertFalse(AgentActivityBridge.read(sample(), directory: directory, now: 600)!.connected)
