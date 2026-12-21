@@ -69,8 +69,8 @@ final class AdvisorState {
         report = nil; table = nil; runStatus = .idle
     }
 
-    func begin() {
-        scheduler.started()
+    func begin(now: TimeInterval) {
+        scheduler.started(now: now)
         runStatus = .analyzing
     }
 
@@ -170,11 +170,18 @@ extension MemoryMonitor {
                 ?? assistant.opportunities.first { $0.identity == identity }?.reason
             builder.addProcess(entry, activity: assistant.activity[entry.id],
                                allowed: advisorActions(for: entry).sorted { $0.rawValue < $1.rawValue },
-                               blockedReason: blocked, context: processOrigins[identity]?.message)
+                               blockedReason: blocked,
+                               context: advisorContext(entry, origin: processOrigins[identity]))
         }
         let foreground = frontmostPID.flatMap { pid in processes.first { $0.id == pid } }
         return builder.build(memory: memory, foregroundApp: foreground?.title,
                              foregroundProject: foreground.map(\.sample.project).flatMap { $0.isEmpty ? nil : $0 })
+    }
+
+    /// What RamCleaner knows about the item beyond its numbers, e.g. that an editor extension restarts it.
+    private func advisorContext(_ entry: ProcessEntry, origin: ProcessOriginSummary?) -> String? {
+        let parts = [entry.developmentActivity?.explanation, origin?.message].compactMap { $0 }
+        return parts.isEmpty ? nil : parts.joined(separator: " ")
     }
 
     /// Writes the exact request body RamCleaner would send, without the API key, for comparing models offline.
@@ -186,15 +193,24 @@ extension MemoryMonitor {
     }
 
     /// Called after each refresh. Analyzes once per panel open, unless the last analysis is under 5 minutes old.
+    /// While the panel stays open, analyzes again when an item gains an action it lacked last time
+    /// (e.g. a helper crosses its idle threshold), so Claude's verdict is never one it was forced into.
     func runAdvisorIfNeeded() {
-        guard advisor.openPending, isVisible, !diagnosticMode, !processReadFailed, let memory = snapshot else { return }
-        advisor.openPending = false
+        guard isVisible, !diagnosticMode, !processReadFailed, let memory = snapshot else { return }
         let now = ProcessInfo.processInfo.systemUptime
-        guard advisor.scheduler.shouldAnalyzeOnOpen(enabled: advisor.enabled, now: now),
-              let key = ClaudeKeychain.load() else { return }
+        let opening = advisor.openPending
+        advisor.openPending = false
+        let onOpen = opening && advisor.scheduler.shouldAnalyzeOnOpen(enabled: advisor.enabled, now: now)
+        let mayRerun = !onOpen && advisor.table != nil &&
+            advisor.scheduler.shouldReanalyzeForNewActions(enabled: advisor.enabled, now: now)
+        guard onOpen || mayRerun else { return }
         let (snapshot, table) = buildAdvisorSnapshot(memory: memory)
         guard !table.refs.isEmpty else { return }
-        advisor.begin()
+        if !onOpen {
+            guard let previous = advisor.table, previous.gainedActions(in: table) else { return }
+        }
+        guard let key = ClaudeKeychain.load() else { return }
+        advisor.begin(now: now)
         onUpdate?()
         Task {
             do {

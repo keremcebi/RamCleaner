@@ -51,6 +51,12 @@ public struct AgentActivity: Codable, Sendable {
         connected && controlToken != nil && chat.canStop == true && chat.state != .unknown
     }
 
+    /// A Claude worker serves exactly one chat, so ending the worker stops only that chat,
+    /// even when the bridge has lost track of the chat's state.
+    public func canStopUnknownClaudeChat(_ chat: AgentChat) -> Bool {
+        provider == .claude && connected && chats.count == 1 && chats[0].id == chat.id && chat.state == .unknown
+    }
+
     public var label: String {
         guard connected, !chats.isEmpty else { return "Chat state unknown" }
         if chats.count == 1 { return chats[0].state.label }
@@ -165,6 +171,31 @@ public struct AgentHostSummary: Sendable {
     public let activity: AgentActivity
     public let footprintBytes: UInt64
     public let processCount: Int
+    /// The worker and its descendants.
+    public let memberPIDs: [Int32]
+
+    public init(sample: ProcessSample, activity: AgentActivity, footprintBytes: UInt64, processCount: Int,
+                memberPIDs: [Int32] = []) {
+        self.sample = sample; self.activity = activity; self.footprintBytes = footprintBytes
+        self.processCount = processCount; self.memberPIDs = memberPIDs
+    }
+
+    /// How long every process of this host has been quiet; nil until all of them have reliable observations.
+    public func quietSeconds(processActivity: [Int32: ProcessActivity]) -> TimeInterval? {
+        var quiet = TimeInterval.infinity
+        for pid in memberPIDs.isEmpty ? [sample.pid] : memberPIDs {
+            guard let observed = processActivity[pid], observed.reliable else { return nil }
+            quiet = min(quiet, observed.idleSeconds)
+        }
+        return quiet
+    }
+
+    /// Claude chats in an unknown state whose processes have been quiet for at least `minimumQuietSeconds`.
+    public func stoppableUnknownChats(processActivity: [Int32: ProcessActivity],
+                                      minimumQuietSeconds: TimeInterval) -> [AgentChat] {
+        guard let quiet = quietSeconds(processActivity: processActivity), quiet >= minimumQuietSeconds else { return [] }
+        return activity.chats.filter { activity.canStopUnknownClaudeChat($0) }
+    }
 
     public func reviewableChats(now: TimeInterval) -> [AgentChat] {
         activity.chats.filter { ($0.idleSeconds(now: now) ?? 0) >= 120 }
@@ -188,7 +219,7 @@ public struct AgentHostSummary: Sendable {
                 return overflow ? .max : sum
             }
             return AgentHostSummary(sample: root.sample, activity: activity,
-                footprintBytes: bytes, processCount: members.count)
+                footprintBytes: bytes, processCount: members.count, memberPIDs: members.map(\.id))
         }.sorted {
             let left = !$0.reviewableChats(now: now).isEmpty
             let right = !$1.reviewableChats(now: now).isEmpty

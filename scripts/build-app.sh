@@ -30,5 +30,12 @@ cat > "$app_path/Contents/Info.plist" <<'PLIST'
     <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST
-codesign --force --sign - "$app_path"
+# Sign with a stable identity so Keychain "Always Allow" survives rebuilds.
+# Ad-hoc signatures (-) change with every build, which re-triggers the prompt.
+sign_identity="${RAMCLEANER_SIGN_IDENTITY:-$(security find-identity -v -p codesigning | awk -F'"' '/Apple Development/ {print $2; exit}')}"
+if [[ -z "$sign_identity" ]]; then
+    echo "warning: no Apple Development identity found; using ad-hoc signing (Keychain will re-prompt after each build)" >&2
+    sign_identity="-"
+fi
+codesign --force --sign "$sign_identity" "$app_path"
 printf 'Built %s\n' "$app_path"

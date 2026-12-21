@@ -19,6 +19,7 @@ enum AgentChatStopper {
     }
 
     static func stop(host: AgentHostSummary, chat: AgentChat) -> Result {
+        if host.activity.canStopUnknownClaudeChat(chat) { return stopUnknownClaudeChat(host: host, chat: chat) }
         guard let activity = AgentActivityBridge.read(host.sample), activity.canStop(chat),
               let current = activity.chats.first(where: { $0.id == chat.id }),
               current.state == chat.state, current.stateSinceUptime == chat.stateSinceUptime,
@@ -47,5 +48,25 @@ enum AgentChatStopper {
         } catch {
             return Result(ok: false, message: "Could not stop this chat: \(error.localizedDescription)")
         }
+    }
+
+    /// The bridge refuses chats whose state it lost, and bridges already running keep their old code.
+    /// The bridge's own Claude stop ends the worker, so do the same: one worker serves one chat.
+    private static func stopUnknownClaudeChat(host: AgentHostSummary, chat: AgentChat) -> Result {
+        guard let activity = AgentActivityBridge.read(host.sample), activity.canStopUnknownClaudeChat(chat),
+              let current = activity.chats.first, current.stateSinceUptime == chat.stateSinceUptime else {
+            return Result(ok: false, message: "The chat's activity changed. Refresh before trying again.")
+        }
+        let status = host.sample.requestStop()
+        guard status == 0 else {
+            return Result(ok: false, message: status == ESRCH ? "The chat process has already exited."
+                          : "Could not stop this chat (error \(status)).")
+        }
+        let deadline = Date().addingTimeInterval(5)
+        while Date() < deadline {
+            if host.sample.terminationStatus() != 0 { return Result(ok: true, message: "Claude chat worker stopped.") }
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        return Result(ok: false, message: "Stop was sent, but the Claude worker has not exited yet.")
     }
 }

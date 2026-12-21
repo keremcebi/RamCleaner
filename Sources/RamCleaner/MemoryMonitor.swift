@@ -41,7 +41,7 @@ final class MemoryMonitor {
     var frontmostPID: Int32?
     var processReadFailed = false
     var lastAppUpdate: Date?
-    private var lastProcessSampleUptime: TimeInterval?
+    private(set) var lastProcessSampleUptime: TimeInterval?
     var onUpdate: (() -> Void)?
     private(set) var isVisible = false
     private var timer: Timer?

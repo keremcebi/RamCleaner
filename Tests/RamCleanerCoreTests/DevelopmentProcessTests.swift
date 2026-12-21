@@ -77,6 +77,21 @@ final class DevelopmentProcessTests: XCTestCase {
         XCTAssertNil(DevelopmentProcessBridge.activity(from: inspection(log: future))?.idleSince)
     }
 
+    func testGradleNeedsTenSecondsOfIdleAndLabelShowsDuration() throws {
+        // inspection() samples at start + 600s = 12:04:10 local log time.
+        let recent = try parse(idle("12:04:02.000"))
+        XCTAssertNil(DevelopmentProcessBridge.activity(from: inspection(log: recent))?.idleSince)
+        XCTAssertFalse(entry(DevelopmentProcessBridge.activity(from: inspection(log: recent))).canManuallyStopGradle)
+        let settled = try parse(idle("12:04:00.000"))
+        let status = try XCTUnwrap(DevelopmentProcessBridge.activity(from: inspection(log: settled)))
+        let since = try XCTUnwrap(status.idleSince)
+        XCTAssertTrue(entry(status).canManuallyStopGradle)
+        XCTAssertEqual(status.label(now: since.addingTimeInterval(42)), "Gradle idle for 42s")
+        XCTAssertEqual(status.label(now: since.addingTimeInterval(12 * 60 + 5)), "Gradle idle for 12m")
+        XCTAssertEqual(status.label(now: since.addingTimeInterval(3 * 3600 + 300)), "Gradle idle for 3h 5m")
+        XCTAssertEqual(status.label(now: since.addingTimeInterval(50 * 3600)), "Gradle idle for 2d 2h")
+    }
+
     func testOldIdleStateSurvivesRegistryNoiseAndChunkBoundariesButNotANewerBuild() {
         let newerNoise = "2026-10-01T12:30:00.000+0300 [DEBUG] Lock acquired\n"
         let event = idle() + "\n"
@@ -159,5 +174,50 @@ final class DevelopmentProcessTests: XCTestCase {
         XCTAssertEqual(DevelopmentProcessBridge.requestEmulatorStop(fakeEmulator), EBUSY)
         XCTAssertEqual(actual.terminationStatus(), 0)
         XCTAssertTrue(child.isRunning)
+    }
+
+    private func hubInspection(ancestors: [ProcessLaunchDetails]) -> (ProcessSample, ProcessInspection) {
+        let hub = ProcessSample(pid: 123, parentPID: ancestors.first?.sample.pid ?? 1, residentBytes: 100, name: "agy",
+                                path: "/Users/test/.gemini/bin/agy", startSeconds: 1_790_844_850, listeningPorts: [61040],
+                                footprintBytes: 128 * 1_048_576, cpuNanoseconds: 0, diskReadBytes: 0, diskWrittenBytes: 0)
+        let arguments = [hub.path, "--hub", "--hub-port=61040", "--app_data_dir=antigravity", "--add-dir=/Users/test/Dev/RamCleaner"]
+        return (hub, ProcessInspection(inspectedAt: start, process: .init(sample: hub, arguments: arguments, workingDirectory: nil),
+                                       ancestors: ancestors, gradle: nil, notes: []))
+    }
+
+    func testAntigravityHubOwnedByEditorIsBlockedBecauseItRestarts() throws {
+        let helper = ProcessSample(pid: 433, parentPID: 99, residentBytes: 100, name: "Code Helper (Plugin)",
+            path: "/Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper (Plugin).app/Contents/MacOS/Code Helper (Plugin)",
+            startSeconds: 1_790_000_000, listeningPorts: [])
+        let (hub, inspection) = hubInspection(ancestors: [.init(sample: helper, arguments: [], workingDirectory: nil)])
+        let status = try XCTUnwrap(DevelopmentProcessBridge.activity(from: inspection))
+        XCTAssertEqual(status.kind, .antigravityHub)
+        XCTAssertEqual(status.project, "RamCleaner")
+        XCTAssertEqual(status.hostApp, "VS Code")
+        XCTAssertTrue(status.blocksCleanup)
+        XCTAssertTrue(status.explanation.contains("starts it again"))
+        let target = ProcessEntry(sample: hub, category: .localhost, title: "Antigravity hub", context: "",
+                                  canStop: true, developmentActivity: status)
+        XCTAssertFalse(target.canManuallyStopLocalhost)
+        XCTAssertNil(target.cleanupSafetyReason)
+    }
+
+    func testOrphanedAntigravityHubGetsStopServer() throws {
+        let (hub, inspection) = hubInspection(ancestors: [])
+        let status = try XCTUnwrap(DevelopmentProcessBridge.activity(from: inspection))
+        XCTAssertNil(status.hostApp)
+        XCTAssertFalse(status.blocksCleanup)
+        XCTAssertTrue(status.isOrphanedAntigravityHub)
+        XCTAssertEqual(status.label(now: start), "RamCleaner · editor closed · leftover")
+        let target = ProcessEntry(sample: hub, category: .localhost, title: "Antigravity hub", context: "",
+                                  canStop: true, developmentActivity: status)
+        XCTAssertTrue(target.canManuallyStopLocalhost)
+    }
+
+    func testAgyWithoutHubFlagIsNotAHub() {
+        let (hub, _) = hubInspection(ancestors: [])
+        let plain = ProcessInspection(inspectedAt: start, process: .init(sample: hub, arguments: [hub.path, "chat"], workingDirectory: nil),
+                                      ancestors: [], gradle: nil, notes: [])
+        XCTAssertNil(DevelopmentProcessBridge.activity(from: plain))
     }
 }

@@ -34,7 +34,8 @@ public struct ProcessEntry: Identifiable, Codable, Sendable {
         canStop && !taskBlocksCleanup && developmentActivity?.kind == .gradleDaemon && developmentActivity?.idleSince != nil
     }
     public var canManuallyStopLocalhost: Bool {
-        category == .localhost && canStop && !taskBlocksCleanup && developmentActivity == nil &&
+        category == .localhost && canStop && !taskBlocksCleanup &&
+            (developmentActivity == nil || developmentActivity?.isOrphanedAntigravityHub == true) &&
             sample.pid > 1 && sample.startSeconds > 0 && !sample.path.isEmpty &&
             !sample.path.hasPrefix("/System/") && !sample.path.hasPrefix("/usr/libexec/") &&
             !sample.listeningPorts.isEmpty
@@ -52,7 +53,7 @@ public struct ProcessEntry: Identifiable, Codable, Sendable {
         guard canStop, !taskBlocksCleanup else { return nil }
         // Gradle's own command listener is expected; generic servers remain excluded.
         if developmentActivity?.kind == .gradleDaemon, developmentActivity?.idleSince != nil {
-            return "Gradle reports idle; its build cache can be recreated"
+            return "Gradle idle 10s+; its build cache can be recreated"
         }
         guard sample.listeningPorts.isEmpty, !sample.portsTruncated else { return nil }
         let executable = sample.path.split(separator: "/").last?.lowercased()

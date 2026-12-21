@@ -93,7 +93,12 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
     private var lastAgentStopResult: AgentChatStopper.Result?
     private let stopIdleChatsButton = NSButton(title: "Stop idle 10m+", target: nil, action: nil)
     private var idleChatStopTargets: [AgentChatRow] = []
+    private var hostFootprintSamples: [String: [(uptime: TimeInterval, bytes: UInt64)]] = [:]
+    private var lastRecordedHostSampleUptime: TimeInterval?
+    private static let savingsAverageWindow: TimeInterval = 3
+    private static let savedMessageDuration: TimeInterval = 30
     private static let idleChatStopMinimumSeconds: TimeInterval = 600
+    private static let unknownChatManualStopQuietSeconds: TimeInterval = 120
     var agentStopDidSucceed: Bool? { lastAgentStopResult?.ok }
     private let refreshButton = NSButton()
     private let refreshSpinner = NSProgressIndicator()
@@ -114,20 +119,33 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
     private var displayedOpportunities: [OptimizationOpportunity] {
         monitor.cleanupOpportunities
     }
-    /// Everything with an action, largest first. Each process appears once.
+    /// Everything with an action, ranked by Claude's verdict, then largest first. Each process appears once.
     private var displayedProcesses: [ProcessEntry] {
         var seen = Set<ProcessIdentity>()
         let all = monitor.manualSimulators.map(\.entry) + displayedOpportunities.map(\.entry) +
             monitor.manualGradleDaemons + monitor.manualEmulators + monitor.manualLocalhosts + monitor.manualDevelopmentTools
-        return all.filter { seen.insert(ProcessIdentity($0.sample)).inserted }.sorted {
-            let left = displayedBytes($0), right = displayedBytes($1)
-            return left != right ? left > right : $0.id < $1.id
-        }
+        return rankedByAdvice(all.filter { seen.insert(ProcessIdentity($0.sample)).inserted })
     }
-    /// Processes over 500 MB that have no action, shown below the actionable ones.
+    /// Processes over 500 MB that have no action, shown below the actionable ones, ranked the same way.
     private var largeProcesses: [ProcessEntry] {
         let actionable = Set(displayedProcesses.map { ProcessIdentity($0.sample) })
-        return monitor.highMemoryProcesses.filter { !actionable.contains(ProcessIdentity($0.sample)) }
+        return rankedByAdvice(monitor.highMemoryProcesses.filter { !actionable.contains(ProcessIdentity($0.sample)) })
+    }
+    /// Safe to stop, then restart, then your call, then no verdict, then keep.
+    private func adviceRank(_ entry: ProcessEntry) -> Int {
+        switch advisorSuggestions[ProcessIdentity(entry.sample)]?.verdict {
+        case .stop?: return 0
+        case .restart?: return 1
+        case .askUser?: return 2
+        case nil: return 3
+        case .keep?: return 4
+        }
+    }
+    private func rankedByAdvice(_ entries: [ProcessEntry]) -> [ProcessEntry] {
+        entries.map { (entry: $0, rank: adviceRank($0), bytes: displayedBytes($0)) }.sorted {
+            if $0.rank != $1.rank { return $0.rank < $1.rank }
+            return $0.bytes != $1.bytes ? $0.bytes > $1.bytes : $0.entry.id < $1.entry.id
+        }.map(\.entry)
     }
     private var orderedProcesses: [(entry: ProcessEntry, group: ProcessGroup)] {
         displayedProcesses.map { ($0, .actionable) } + largeProcesses.map { ($0, .large) }
@@ -401,7 +419,8 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
 
     private func updateAdvisor() {
         let resolution = monitor.advisorResolution()
-        advisorSuggestions = Dictionary((resolution?.suggestions ?? []).map { ($0.target.rootIdentity, $0) },
+        // A verdict on an item Claude could not act on is always "keep": hide it rather than present it as advice.
+        advisorSuggestions = Dictionary((resolution?.suggestions ?? []).filter(\.hadChoice).map { ($0.target.rootIdentity, $0) },
                                         uniquingKeysWith: { first, _ in first })
         advisorPlan = resolution?.plan ?? []
         advisorLabel.textColor = .secondaryLabelColor
@@ -450,7 +469,8 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
 
     private func advice(for identity: ProcessIdentity) -> (text: String, color: NSColor)? {
         guard let suggestion = advisorSuggestions[identity] else { return nil }
-        var text = "Claude · \(suggestion.verdict.label): \(suggestion.explanation)"
+        var text = "Claude · \(suggestion.verdict.label)"
+        if !suggestion.explanation.isEmpty { text += ": \(suggestion.explanation)" }
         if let reason = suggestion.disabledReason { text += " (\(reason))" }
         let color: NSColor
         switch suggestion.verdict {
@@ -499,7 +519,7 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
         let alert = NSAlert()
         alert.messageText = "Stop \(plan.count) item\(plan.count == 1 ? "" : "s") to free about \(MemoryFormatting.bytes(bytes))?"
         alert.informativeText = plan.map {
-            "• \(advisorName($0)) (\(MemoryFormatting.bytes($0.memoryBytes))): \($0.explanation)"
+            "• \(advisorName($0)) (\(MemoryFormatting.bytes($0.memoryBytes)))" + ($0.explanation.isEmpty ? "" : ": \($0.explanation)")
         }.joined(separator: "\n") + "\n\nEach item uses its own Stop or Quit action, and RamCleaner checks it again first. Ongoing work in these items will end."
         alert.alertStyle = .warning
         alert.addButton(withTitle: "Cancel")
@@ -675,8 +695,14 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
         selectedSection = .cleanup
         update()
         let actionable = displayedProcesses
-        // Actionable rows come first, largest first; large rows have no action and are all over 500 MB.
-        guard zip(actionable, actionable.dropFirst()).allSatisfy({ displayedBytes($0) >= displayedBytes($1) }),
+        // Actionable rows come first, by Claude's verdict then largest first; large rows have no action and are all over 500 MB.
+        func inOrder(_ entries: [ProcessEntry]) -> Bool {
+            zip(entries, entries.dropFirst()).allSatisfy { left, right in
+                let l = adviceRank(left), r = adviceRank(right)
+                return l != r ? l < r : displayedBytes(left) >= displayedBytes(right)
+            }
+        }
+        guard inOrder(actionable), inOrder(largeProcesses),
               largeProcesses.allSatisfy({ $0.memoryBytes > ProcessInventory.highMemoryThresholdBytes }) else { return false }
         var ranked = orderedProcesses.map(\.entry.id)
         repeat {
@@ -713,7 +739,7 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
                     cell.quitButton.onTrackingChange?(false)
                     guard sameCell === cell else { return false }
                 } else if entry.developmentTool != nil, monitor.canStopDevelopmentTool(entry) {
-                    guard cell.quitButton.title == "Stop", cell.quitButton.menu == nil,
+                    guard cell.quitButton.title == "Restart", cell.quitButton.menu == nil,
                           !cell.originField.isHidden else { return false }
                 }
                 ranked.removeFirst()
@@ -762,16 +788,58 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
             }
             return chats.isEmpty ? [AgentChatRow(host: host, chat: nil)] : chats.map { AgentChatRow(host: host, chat: $0) }
         }
+        let quiet = monitor.assistant.agentQuietActivity
         idleChatStopTargets = hosts.flatMap { host in
-            host.stoppableIdleChats(minimumIdleSeconds: Self.idleChatStopMinimumSeconds, now: now)
+            (host.stoppableIdleChats(minimumIdleSeconds: Self.idleChatStopMinimumSeconds, now: now) +
+             host.stoppableUnknownChats(processActivity: quiet, minimumQuietSeconds: Self.idleChatStopMinimumSeconds))
                 .map { AgentChatRow(host: host, chat: $0) }
         }.filter { !stoppingChats.contains($0.key) }
         let count = idleChatStopTargets.count
         stopIdleChatsButton.title = count > 0 ? "Stop idle 10m+ (\(count))" : "Stop idle 10m+"
         stopIdleChatsButton.isEnabled = count > 0
         stopIdleChatsButton.toolTip = count > 0
-            ? "Stop \(count) chat\(count == 1 ? "" : "s") finished and inactive for 10+ minutes."
-            : "No stoppable chats have been finished and inactive for 10+ minutes."
+            ? "Stop \(count) chat\(count == 1 ? "" : "s") finished and inactive for 10+ minutes, or with an unknown state and quiet for 10+ minutes."
+            : "No stoppable chats have been finished and inactive, or quiet with an unknown state, for 10+ minutes."
+        recordHostFootprints(hosts: hosts)
+    }
+
+    /// Keeps the last few seconds of each chat host's memory, one point per process scan.
+    private func recordHostFootprints(hosts: [AgentHostSummary]) {
+        guard let sampled = monitor.lastProcessSampleUptime, sampled != lastRecordedHostSampleUptime else { return }
+        lastRecordedHostSampleUptime = sampled
+        let live = Set(hosts.map(Self.hostKey))
+        hostFootprintSamples = hostFootprintSamples.filter { live.contains($0.key) }
+        for host in hosts {
+            var samples = hostFootprintSamples[Self.hostKey(host), default: []]
+            samples.append((uptime: sampled, bytes: host.footprintBytes))
+            samples.removeAll { sampled - $0.uptime > Self.savingsAverageWindow }
+            hostFootprintSamples[Self.hostKey(host)] = samples
+        }
+    }
+
+    /// The host's average memory over the last 3 seconds of scans; its current value when no recent scan exists.
+    private func recentAverageFootprint(of host: AgentHostSummary, now: TimeInterval) -> UInt64 {
+        let recent = (hostFootprintSamples[Self.hostKey(host)] ?? []).filter { now - $0.uptime <= Self.savingsAverageWindow }
+        guard !recent.isEmpty else { return host.footprintBytes }
+        let total = recent.reduce(0.0) { $0 + Double($1.bytes) }
+        return UInt64(total / Double(recent.count))
+    }
+
+    /// A chat with a known state follows the bridge; a Claude chat whose state is unknown needs quiet processes.
+    private func canStop(_ row: AgentChatRow) -> Bool {
+        guard let chat = row.chat else { return false }
+        if row.host.activity.canStopUnknownClaudeChat(chat) {
+            return (unknownChatQuietSeconds(row.host) ?? 0) >= Self.unknownChatManualStopQuietSeconds
+        }
+        return row.host.activity.canStop(chat)
+    }
+
+    private func unknownChatQuietSeconds(_ host: AgentHostSummary) -> TimeInterval? {
+        host.quietSeconds(processActivity: monitor.assistant.agentQuietActivity)
+    }
+
+    private static func hostKey(_ host: AgentHostSummary) -> String {
+        "\(host.sample.pid):\(host.sample.startSeconds):\(host.sample.startMicroseconds)"
     }
 
     @objc private func stopIdleAgentChats() {
@@ -780,30 +848,63 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
         let rows = targets.filter { stoppingChats.insert($0.key).inserted }
         guard !rows.isEmpty else { return }
         lastAgentStopResult = nil
-        agentStatus.stringValue = "Stopping \(rows.count) idle chat\(rows.count == 1 ? "" : "s")…"
+        // Freeze each host's 3-second average at the click, before stopping changes its memory.
+        let now = ProcessInfo.processInfo.systemUptime
+        var averages: [String: UInt64] = [:]
+        rows.forEach { averages[Self.hostKey($0.host)] = recentAverageFootprint(of: $0.host, now: now) }
+        let expectedBytes = averages.values.reduce(UInt64(0)) { total, bytes in
+            let (sum, overflow) = total.addingReportingOverflow(bytes)
+            return overflow ? .max : sum
+        }
+        agentStatus.stringValue = "Stopping \(rows.count) idle chat\(rows.count == 1 ? "" : "s")… Saving ~\(MemoryFormatting.bytes(expectedBytes))."
+        agentStatus.toolTip = "The chats' average memory over the 3 seconds before the click."
         agentStatus.textColor = .secondaryLabelColor
         update()
+        // Stop different hosts at the same time; chats that share a host go one after another.
+        let rowsByHost = Dictionary(grouping: rows, by: { Self.hostKey($0.host) }).values.map(Array.init)
         Task {
-            let results = await Task.detached(priority: .userInitiated) {
-                rows.compactMap { row in row.chat.map { AgentChatStopper.stop(host: row.host, chat: $0) } }
-            }.value
+            let results = await withTaskGroup(of: [(row: AgentChatRow, result: AgentChatStopper.Result)].self) { group in
+                for hostRows in rowsByHost {
+                    group.addTask(priority: .userInitiated) {
+                        hostRows.compactMap { row in row.chat.map { (row: row, result: AgentChatStopper.stop(host: row.host, chat: $0)) } }
+                    }
+                }
+                var all: [(row: AgentChatRow, result: AgentChatStopper.Result)] = []
+                for await hostResults in group { all += hostResults }
+                return all
+            }
             rows.forEach { stoppingChats.remove($0.key) }
-            let stopped = results.filter(\.ok).count
-            let failure = results.first { !$0.ok }?.message
-            let message = failure.map { "Stopped \(stopped) of \(rows.count) idle chats. \($0)" }
-                ?? "Stopped \(stopped) idle chat\(stopped == 1 ? "" : "s")."
+            let stopped = results.filter(\.result.ok).count
+            let failure = results.first { !$0.result.ok }?.result.message
+            // Count each host once, even when several of its chats were stopped.
+            let stoppedHosts = Set(results.filter(\.result.ok).map { Self.hostKey($0.row.host) })
+            let savedBytes = stoppedHosts.reduce(UInt64(0)) { total, key in
+                let (sum, overflow) = total.addingReportingOverflow(averages[key] ?? 0)
+                return overflow ? .max : sum
+            }
+            let saved = stopped > 0 ? " Saved ~\(MemoryFormatting.bytes(savedBytes))." : ""
+            let message = failure.map { "Stopped \(stopped) of \(rows.count) idle chats.\(saved) \($0)" }
+                ?? "Stopped \(stopped) idle chat\(stopped == 1 ? "" : "s").\(saved)"
             let result = AgentChatStopper.Result(ok: failure == nil, message: message)
             lastAgentStopResult = result
             agentStatus.stringValue = message
-            agentStatus.toolTip = message
+            agentStatus.toolTip = stopped > 0
+                ? message + " Saved memory is the stopped chats' average memory over the 3 seconds before the click."
+                : message
             agentStatus.textColor = result.ok ? .secondaryLabelColor : .systemRed
             update()
             monitor.refresh()
+            // Clear the message, errors included, after a while unless a newer action has replaced it.
+            try? await Task.sleep(for: .seconds(Self.savedMessageDuration))
+            guard agentStatus.stringValue == message else { return }
+            agentStatus.stringValue = ""
+            agentStatus.toolTip = nil
+            update()
         }
     }
 
     @objc private func stopAgentChat(_ sender: AgentStopButton) {
-        guard let row = sender.row, let chat = row.chat, row.host.activity.canStop(chat),
+        guard let row = sender.row, let chat = row.chat, canStop(row),
               stoppingChats.insert(row.key).inserted else { return }
         lastAgentStopResult = nil
         agentStatus.stringValue = "Stopping \(row.host.activity.provider == .codex ? "Codex" : "Claude") chat…"
@@ -849,16 +950,24 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
         group == .large || (entry.developmentTool != nil && monitor.processOrigins[ProcessIdentity(entry.sample)] != nil)
     }
 
-    private func rowHeight(for entry: ProcessEntry, showsOrigin: Bool = false) -> CGFloat {
-        baseRowHeight(for: entry, showsOrigin: showsOrigin) + adviceHeight(for: ProcessIdentity(entry.sample))
+    /// Where the process came from, plus what the user can do themselves when the row has no action.
+    private func originMessage(_ entry: ProcessEntry, _ group: ProcessGroup) -> String {
+        let origin = (monitor.processOrigins[ProcessIdentity(entry.sample)] ?? .unavailable).message
+        guard group == .large, let hint = LargeProcessHint.hint(for: entry) else { return origin }
+        return "\(origin) \(hint)"
     }
 
-    private func baseRowHeight(for entry: ProcessEntry, showsOrigin: Bool) -> CGFloat {
+    private func rowHeight(for entry: ProcessEntry, group: ProcessGroup) -> CGFloat {
+        baseRowHeight(for: entry, group: group) + adviceHeight(for: ProcessIdentity(entry.sample))
+    }
+
+    private func baseRowHeight(for entry: ProcessEntry, group: ProcessGroup) -> CGFloat {
+        let showsOrigin = showsOrigin(entry, group)
         if !showsOrigin, monitor.simulator(for: entry) != nil { return AppRowView.idleRowHeight }
         let activity = activityText(for: entry)
         if showsOrigin {
-            let origin = monitor.processOrigins[ProcessIdentity(entry.sample)] ?? .unavailable
-            let detail = activity.isEmpty ? origin.message : "\(origin.message) · \(activity)"
+            let message = originMessage(entry, group)
+            let detail = activity.isEmpty ? message : "\(message) · \(activity)"
             // Allow for the list's native scroller and cell padding when measuring wrapping.
             return AppRowView.singleRowHeight + 4 + wrappedDetailHeight(detail, width: PopoverLayout.contentWidth - 20)
         }
@@ -870,7 +979,7 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
         guard processRows.indices.contains(row) else { return AppRowView.singleRowHeight }
         switch processRows[row] {
         case .header: return GroupHeaderView.rowHeight
-        case let .entry(entry, group): return rowHeight(for: entry, showsOrigin: showsOrigin(entry, group))
+        case let .entry(entry, group): return rowHeight(for: entry, group: group)
         }
     }
 
@@ -886,8 +995,12 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
             cell.nameField.stringValue = "\(name) · \(entry.chat.map { String($0.id.prefix(12)) } ?? emptyLabel)"
             cell.nameField.toolTip = entry.chat?.id
             let idle = entry.chat?.idleSeconds(now: ProcessInfo.processInfo.systemUptime)
+            var quietNote = ""
+            if let chat = entry.chat, entry.host.activity.canStopUnknownClaudeChat(chat) {
+                quietNote = unknownChatQuietSeconds(entry.host).map { " · quiet ~\(Int($0 / 60))m" } ?? " · checking activity…"
+            }
             cell.activityField.stringValue = (entry.chat?.state.label ?? (entry.host.activity.connected ? "Host still running" : "Chat state unknown")) +
-                (idle.map { " · inactive ~\(Int($0 / 60))m" } ?? "")
+                (idle.map { " · inactive ~\(Int($0 / 60))m" } ?? "") + quietNote
             cell.activityField.textColor = entry.chat?.state == .working ? .systemYellow : .labelColor
             cell.detailField.stringValue = "PID \(entry.host.sample.pid) · \(MemoryFormatting.bytes(entry.host.footprintBytes)) host + workers"
             cell.detailField.toolTip = "This is the host's total memory, shared across its chats and workers."
@@ -899,8 +1012,12 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
                 if !tracking { self?.update() }
             }
             cell.stopButton.title = stoppingChats.contains(entry.key) ? "Stopping…" : "Stop"
-            cell.stopButton.isEnabled = !stoppingChats.contains(entry.key) && entry.chat.map { entry.host.activity.canStop($0) } == true
-            cell.stopButton.toolTip = cell.stopButton.isEnabled ?
+            let unknownChat = entry.chat.map { entry.host.activity.canStopUnknownClaudeChat($0) } == true
+            cell.stopButton.isEnabled = !stoppingChats.contains(entry.key) && canStop(entry)
+            cell.stopButton.toolTip = unknownChat ? (cell.stopButton.isEnabled
+                    ? "Stop this chat's Claude worker. Its state is unknown, but its processes have been quiet for 2+ minutes."
+                    : "This chat's state is unknown. Stop becomes available once its processes have been quiet for 2+ minutes.")
+                : cell.stopButton.isEnabled ?
                 (entry.host.activity.provider == .codex ? "Stop this chat's turn and background terminals, then detach it. Codex may retain memory until it unloads the thread." : "Stop this chat's Claude worker, including any ongoing work.") :
                 "Individual Stop is unavailable. Enable the updated AI chat bridge and reopen the chat; unknown activity or missing turn information cannot be targeted."
             return cell
@@ -933,7 +1050,7 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
         }
         let origin = monitor.processOrigins[ProcessIdentity(entry.sample)] ?? .unavailable
         cell.originField.isHidden = !withOrigin
-        cell.originField.stringValue = withOrigin ? origin.message : ""
+        cell.originField.stringValue = withOrigin ? originMessage(entry, group) : ""
         cell.originField.toolTip = origin.evidence
         cell.nameField.stringValue = entry.blenderActivity.map { "\(entry.category.rawValue) — \($0.label)" } ?? "\(entry.category.rawValue) · \(entry.title)"
         if let development = entry.developmentActivity, development.kind == .headlessAndroidEmulator {
@@ -969,7 +1086,7 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
             cell.activityField.toolTip = tool.explanation + "\n" + (cell.activityField.toolTip ?? "")
         }
         if withOrigin {
-            let detail = NSMutableAttributedString(string: origin.message, attributes: [
+            let detail = NSMutableAttributedString(string: originMessage(entry, group), attributes: [
                 .font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor,
             ])
             if !cell.activityField.stringValue.isEmpty {
@@ -1015,6 +1132,16 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
             cell.quitButton.toolTip = tool.explanation + " Idle for \(Int(IdleDevelopmentTool.minimumIdleSeconds / 60))+ minutes. RamCleaner checks it is still idle before stopping, and force quits after 20 seconds only if it stays idle."
             cell.quitButton.menu = nil
             cell.quitButton.isHidden = false
+        }
+        // Helpers their host starts again when needed say Restart: stopping them is how they restart.
+        let comesBack = entry.developmentTool != nil || entry.canManuallyStopGradle ||
+            advisorSuggestions[ProcessIdentity(entry.sample)]?.verdict == .restart
+        if comesBack, !entry.canManuallyStopEmulator {
+            let restartTitles = ["Quit": "Restart", "Stop": "Restart", "Stop Gradle": "Restart Gradle", "Stop server": "Restart server"]
+            if let title = restartTitles[cell.quitButton.title] {
+                cell.quitButton.title = title
+                cell.quitButton.toolTip = "Stops it now; its app starts a fresh copy when it next needs it. " + (cell.quitButton.toolTip ?? "")
+            }
         }
         // Large rows are context only; anything stoppable is listed under Can free.
         if group == .large { cell.quitButton.isHidden = true }
@@ -1452,7 +1579,13 @@ private final class AppRowView: NSTableCellView {
         // Native table styles inset cells; place actions relative to the actual cell width.
         let right = bounds.width
         let titleY = bounds.height - Self.singleRowHeight + 5
-        let buttonWidth: CGFloat = quitButton.title == "Stop emulator" ? 94 : (["Stop Gradle", "Stop server", "Shut down"].contains(quitButton.title) ? 84 : 52)
+        let buttonWidth: CGFloat
+        switch quitButton.title {
+        case "Stop emulator", "Restart Gradle", "Restart server": buttonWidth = 94
+        case "Stop Gradle", "Stop server", "Shut down": buttonWidth = 84
+        case "Restart": buttonWidth = 62
+        default: buttonWidth = 52
+        }
         let quitWidth: CGFloat = quitButton.isHidden && quitSpinner.isHidden ? 0 : buttonWidth + 10
         let actionWidth: CGFloat = quitWidth
         let memoryRight = right - actionWidth - 4

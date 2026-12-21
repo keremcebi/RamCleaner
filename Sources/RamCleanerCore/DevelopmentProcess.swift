@@ -2,7 +2,7 @@ import Foundation
 import Darwin
 
 public enum DevelopmentProcessKind: String, Codable, Sendable {
-    case gradleDaemon, headlessAndroidEmulator
+    case gradleDaemon, headlessAndroidEmulator, antigravityHub
 }
 
 /// Live evidence is sampled again before cleanup; it is never a persistent permission.
@@ -10,29 +10,94 @@ public struct DevelopmentProcessActivity: Codable, Sendable {
     public let kind: DevelopmentProcessKind
     public let idleSince: Date?
     public let deviceName: String?
+    /// Antigravity hub: the project folder name from `--add-dir`.
+    public let project: String?
+    /// Antigravity hub: the app in its live parent chain that restarts it (e.g. "VS Code"); nil when orphaned.
+    public let hostApp: String?
 
-    public var blocksCleanup: Bool { kind == .gradleDaemon && idleSince == nil }
-    public var label: String {
+    public init(kind: DevelopmentProcessKind, idleSince: Date?, deviceName: String?,
+                project: String? = nil, hostApp: String? = nil) {
+        self.kind = kind; self.idleSince = idleSince; self.deviceName = deviceName
+        self.project = project; self.hostApp = hostApp
+    }
+
+    /// Gradle marks itself idle between every build step; only a quiet spell this long counts as idle.
+    public static let minimumGradleIdleSeconds: TimeInterval = 10
+
+    /// A hub its editor still owns is restarted within seconds of stopping, so stopping it frees nothing.
+    public var blocksCleanup: Bool {
+        (kind == .gradleDaemon && idleSince == nil) || (kind == .antigravityHub && hostApp != nil)
+    }
+    /// A hub whose editor has gone away is a leftover; the explicit "Stop server" applies to it.
+    public var isOrphanedAntigravityHub: Bool { kind == .antigravityHub && hostApp == nil }
+    public var label: String { label(now: Date()) }
+    public func label(now: Date) -> String {
         switch kind {
-        case .gradleDaemon: return idleSince == nil ? "Gradle busy or status unknown" : "Gradle reports idle"
+        case .gradleDaemon:
+            guard let idleSince else { return "Gradle busy or status unknown" }
+            return "Gradle idle for \(Self.duration(now.timeIntervalSince(idleSince)))"
         case .headlessAndroidEmulator: return "Headless emulator · manual stop only"
+        case .antigravityHub:
+            let project = project.map { "\($0) · " } ?? ""
+            guard let hostApp else { return project + "editor closed · leftover" }
+            return project + "\(hostApp) restarts it"
         }
+    }
+    /// "45s", "12m", "3h 5m", "2d 4h".
+    static func duration(_ seconds: TimeInterval) -> String {
+        let total = max(0, Int(seconds))
+        if total < 60 { return "\(total)s" }
+        let minutes = total / 60
+        if minutes < 60 { return "\(minutes)m" }
+        let hours = minutes / 60
+        if hours < 24 { return minutes % 60 == 0 ? "\(hours)h" : "\(hours)h \(minutes % 60)m" }
+        return hours % 24 == 0 ? "\(hours / 24)d" : "\(hours / 24)d \(hours % 24)h"
     }
     public var explanation: String {
         switch kind {
         case .gradleDaemon:
             return idleSince == nil
                 ? "No current idle state verified in this daemon's log. Build completion alone cannot authorize cleanup."
-                : "This daemon's latest recorded state is idle. Its build cache can be recreated; stopping it makes the next build slower."
+                : "This daemon has been idle for at least \(Int(Self.minimumGradleIdleSeconds)) seconds. Its build cache can be recreated; stopping it makes the next build slower."
         case .headlessAndroidEmulator:
             return "Runs without a window and can outlive the project window. Stop ends this virtual device and any app or test running inside it. Its working folder does not prove that its project is closed."
+        case .antigravityHub:
+            let folder = project.map { " for \($0)" } ?? ""
+            guard let hostApp else {
+                return "Antigravity agent hub\(folder). The editor window that started it is gone, so nothing restarts it: it is a leftover and safe to stop."
+            }
+            return "Antigravity agent hub\(folder), started by the Google Antigravity extension in \(hostApp). The extension starts it again within seconds if it stops, so stopping frees nothing. Close that project's \(hostApp) window, or disable the extension, to free it."
         }
     }
 }
 
 public enum DevelopmentProcessBridge {
     public static func mayRecognize(_ sample: ProcessSample) -> Bool {
-        URL(fileURLWithPath: sample.path).lastPathComponent == "java" || isAndroidEmulatorPath(sample.path)
+        let executable = URL(fileURLWithPath: sample.path).lastPathComponent
+        return executable == "java" || executable == "agy" || isAndroidEmulatorPath(sample.path)
+    }
+
+    /// `agy --hub` is the Antigravity agent hub that the Google Antigravity editor extension runs per window.
+    static func antigravityHub(from inspection: ProcessInspection) -> DevelopmentProcessActivity? {
+        let process = inspection.process
+        guard URL(fileURLWithPath: process.sample.path).lastPathComponent == "agy",
+              process.arguments.contains("--hub") else { return nil }
+        let folder = process.arguments.lazy.compactMap { argument -> String? in
+            guard argument.hasPrefix("--add-dir=") else { return nil }
+            let path = String(argument.dropFirst("--add-dir=".count))
+            return path.isEmpty ? nil : URL(fileURLWithPath: path).lastPathComponent
+        }.first ?? process.arguments.firstIndex(of: "--add-dir").flatMap { index in
+            process.arguments.indices.contains(index + 1) ? URL(fileURLWithPath: process.arguments[index + 1]).lastPathComponent : nil
+        }
+        // ProcessInspection stops at launchd, so an orphaned hub has no app in its ancestors.
+        let host = inspection.ancestors.lazy.compactMap { appName($0.sample.path) }.first
+        return .init(kind: .antigravityHub, idleSince: nil, deviceName: nil, project: folder, hostApp: host)
+    }
+
+    private static func appName(_ path: String) -> String? {
+        guard let end = path.range(of: ".app/Contents/") else { return nil }
+        let name = URL(fileURLWithPath: String(path[..<end.lowerBound])).lastPathComponent
+        return name == "Visual Studio Code" ? "VS Code" : name
     }
 
     private static func isAndroidEmulatorPath(_ path: String) -> Bool {
@@ -43,11 +108,14 @@ public enum DevelopmentProcessBridge {
 
     public static func activity(from inspection: ProcessInspection) -> DevelopmentProcessActivity? {
         let process = inspection.process
+        if let hub = antigravityHub(from: inspection) { return hub }
         if URL(fileURLWithPath: process.sample.path).lastPathComponent == "java",
            process.role == "Gradle build daemon" {
-            let idle = inspection.gradle?.daemonIdleSince
-            return .init(kind: .gradleDaemon,
-                         idleSince: idle.flatMap { $0 <= inspection.inspectedAt ? $0 : nil }, deviceName: nil)
+            // A future timestamp or an idle spell shorter than the minimum is treated as busy.
+            let idle = inspection.gradle?.daemonIdleSince.flatMap {
+                inspection.inspectedAt.timeIntervalSince($0) >= DevelopmentProcessActivity.minimumGradleIdleSeconds ? $0 : nil
+            }
+            return .init(kind: .gradleDaemon, idleSince: idle, deviceName: nil)
         }
         guard isAndroidEmulatorPath(process.sample.path), process.arguments.contains("-no-window"),
               let index = process.arguments.firstIndex(of: "-avd"),
@@ -67,9 +135,14 @@ public enum DevelopmentProcessBridge {
             guard let inspection = try? session.read(sample), let status = activity(from: inspection) else { continue }
             let identity = ProcessIdentity(sample)
             let previous = byIdentity[identity]
-            let title = status.kind == .gradleDaemon ? "Gradle build daemon"
-                : "Android emulator · \(status.deviceName ?? "device")"
-            byIdentity[identity] = ProcessEntry(sample: sample, category: previous?.category ?? .other,
+            let title: String
+            switch status.kind {
+            case .gradleDaemon: title = "Gradle build daemon"
+            case .headlessAndroidEmulator: title = "Android emulator · \(status.deviceName ?? "device")"
+            case .antigravityHub: title = "Antigravity hub"
+            }
+            let fallback: ProcessCategory = status.kind == .antigravityHub && !sample.listeningPorts.isEmpty ? .localhost : .other
+            byIdentity[identity] = ProcessEntry(sample: sample, category: previous?.category ?? fallback,
                 title: title, context: previous?.context ?? sample.project,
                 canStop: !sample.path.isEmpty && sample.startSeconds > 0,
                 blenderActivity: previous?.blenderActivity, agentActivity: previous?.agentActivity,

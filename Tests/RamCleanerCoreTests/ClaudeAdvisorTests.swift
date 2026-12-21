@@ -93,12 +93,25 @@ final class ClaudeAdvisorTests: XCTestCase {
         XCTAssertEqual(blocked.suggestions.first?.disabledReason, "RamCleaner can't stop this item from here")
         XCTAssertTrue(resolution.suggestions[0].actionable)
         XCTAssertFalse(resolution.suggestions[1].actionable, "Not allowed at snapshot time")
+        XCTAssertTrue(resolution.suggestions[0].hadChoice)
+        XCTAssertFalse(resolution.suggestions[1].hadChoice, "Claude had no action to choose for p2")
         XCTAssertFalse(resolution.suggestions[2].actionable, "Changed since analysis")
         XCTAssertEqual(resolution.plan.map(\.ref), ["p1"])
         XCTAssertEqual(resolution.planBytes, 300 * 1_048_576)
 
         let stale = AdvisorResolver.resolve(r, table: table, now: table.takenAt.addingTimeInterval(600)) { _ in [.quitProcess] }
         XCTAssertTrue(stale.plan.isEmpty)
+    }
+
+    func testGainedActionsDetectsNewlyStoppableItems() {
+        let (_, blocked) = build([opportunity(pid: 10, reliable: false)])
+        let (_, allowed) = build([opportunity(pid: 10)])
+        let (_, withNew) = build([opportunity(pid: 10), opportunity(pid: 12)])
+        XCTAssertTrue(blocked.gainedActions(in: allowed), "Same process can now be stopped")
+        XCTAssertFalse(allowed.gainedActions(in: blocked), "Losing an action is not a reason to rerun")
+        XCTAssertFalse(allowed.gainedActions(in: allowed))
+        XCTAssertTrue(allowed.gainedActions(in: withNew), "A new stoppable process")
+        XCTAssertFalse(withNew.gainedActions(in: allowed))
     }
 
     func testRequestShapeAndResponseParsing() throws {
@@ -124,6 +137,32 @@ final class ClaudeAdvisorTests: XCTestCase {
             XCTAssertEqual($0 as? AdvisorError, .refusal("x"))
         }
         XCTAssertThrowsError(try AdvisorAPI.parseResponse(Data("{}".utf8), status: 429))
+    }
+
+    func testPlaceholderExplanationsAreDropped() throws {
+        for junk in ["x", " - ", "n/a", "N/A.", "none", "TBD", "...", ""] {
+            XCTAssertEqual(AdvisorReport.cleanExplanation(junk), "", junk)
+        }
+        XCTAssertEqual(AdvisorReport.cleanExplanation("  Idle Gradle daemon; Gradle restarts it. "),
+                       "Idle Gradle daemon; Gradle restarts it.")
+
+        let json = """
+        {"summary":"s","plan":[],"items":{
+          "p1":{"verdict":"ask_user","action":"none","confidence":"low","explanation":"x"},
+          "p2":{"verdict":"keep","action":"none","confidence":"low","explanation":"Your editor's language server."}}}
+        """
+        let report = try JSONDecoder().decode(AdvisorReport.self, from: Data(json.utf8))
+        XCTAssertEqual(report.items.map(\.explanation), ["", "Your editor's language server."])
+    }
+
+    func testReportWithOnlyPlaceholderExplanationsIsInvalid() {
+        let report = """
+        {\\"summary\\":\\"s\\",\\"plan\\":[],\\"items\\":{\\"p1\\":{\\"verdict\\":\\"ask_user\\",\\"action\\":\\"none\\",\\"confidence\\":\\"low\\",\\"explanation\\":\\"x\\"}}}
+        """
+        let data = Data("{\"content\":[{\"type\":\"text\",\"text\":\"\(report)\"}],\"stop_reason\":\"end_turn\"}".utf8)
+        XCTAssertThrowsError(try AdvisorAPI.parseResponse(data, status: 200)) {
+            guard case .invalidReport = $0 as? AdvisorError else { return XCTFail("\($0)") }
+        }
     }
 
     private func advItem(_ ref: String, _ title: String, kind: AdvisorItem.Kind = .process, category: String = "Process",

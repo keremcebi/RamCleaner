@@ -161,6 +161,13 @@ public struct AdvisorRefTable: Sendable {
     public let records: [String: Record]
     /// Insertion order; also the order of the schema's ref enum.
     public let refs: [String]
+
+    /// True when `current` offers an action for some target that this table did not allow,
+    /// e.g. a helper that has now been idle long enough to stop, or a new stoppable process.
+    public func gainedActions(in current: AdvisorRefTable) -> Bool {
+        let previous = Dictionary(records.values.map { ($0.target, $0.allowed) }, uniquingKeysWith: { $0.union($1) })
+        return current.records.values.contains { !$0.allowed.isSubset(of: previous[$0.target] ?? []) }
+    }
 }
 
 public struct AdvisorSnapshotBuilder: Sendable {
@@ -302,11 +309,28 @@ public struct AdvisorReport: Decodable, Sendable {
             let number = { (ref: String) in Int(ref.dropFirst()) ?? .max }
             items = keyed.sorted { (number($0.key), $0.key) < (number($1.key), $1.key) }.map {
                 AdvisorVerdict(ref: $0.key, verdict: $0.value.verdict, action: $0.value.action,
-                               confidence: $0.value.confidence, explanation: $0.value.explanation)
+                               confidence: $0.value.confidence, explanation: Self.cleanExplanation($0.value.explanation))
             }
         } else {
-            items = try c.decode([AdvisorVerdict].self, forKey: .items)
+            items = try c.decode([AdvisorVerdict].self, forKey: .items).map {
+                AdvisorVerdict(ref: $0.ref, verdict: $0.verdict, action: $0.action,
+                               confidence: $0.confidence, explanation: Self.cleanExplanation($0.explanation))
+            }
         }
+    }
+
+    private static let placeholders: Set<String> = [
+        "na", "n/a", "none", "null", "nil", "tbd", "todo", "placeholder", "explanation", "unknown", "xxx", "...",
+    ]
+
+    /// Returns "" for placeholder text such as "x", "-" or "n/a", which models sometimes emit despite the prompt.
+    public static func cleanExplanation(_ raw: String) -> String {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let letters = text.unicodeScalars.filter(CharacterSet.letters.contains).count
+        if letters < 3 || placeholders.contains(text.lowercased().trimmingCharacters(in: .punctuationCharacters)) {
+            return ""
+        }
+        return text
     }
 }
 
@@ -390,6 +414,8 @@ public struct AdvisorSuggestion: Identifiable, Sendable {
     public let memoryBytes: UInt64
     public let actionable: Bool
     public let disabledReason: String?
+    /// False when RamCleaner offered Claude no action for this item, so any verdict was forced to "keep".
+    public let hadChoice: Bool
 }
 
 public struct AdvisorResolution: Sendable {
@@ -424,7 +450,8 @@ public enum AdvisorResolver {
                 ref: item.ref, target: record.target, verdict: item.verdict,
                 action: wantsAction ? item.action : .none, confidence: item.confidence,
                 explanation: item.explanation, memoryBytes: record.memoryBytes,
-                actionable: wantsAction && reason == nil, disabledReason: reason))
+                actionable: wantsAction && reason == nil, disabledReason: reason,
+                hadChoice: !record.allowed.isEmpty))
         }
         let byRef = Dictionary(suggestions.map { ($0.ref, $0) }, uniquingKeysWith: { first, _ in first })
         var planSeen = Set<String>()
@@ -544,8 +571,13 @@ public enum AdvisorAPI {
         default: break
         }
         guard let text = message.content.first(where: { $0.type == "text" })?.text else { throw AdvisorError.noText }
-        do { return try decoder.decode(AdvisorReport.self, from: Data(text.utf8)) }
+        let report: AdvisorReport
+        do { report = try decoder.decode(AdvisorReport.self, from: Data(text.utf8)) }
         catch { throw AdvisorError.invalidReport(String(describing: error)) }
+        if !report.items.isEmpty, report.items.allSatisfy({ $0.explanation.isEmpty }) {
+            throw AdvisorError.invalidReport("every explanation was empty or a placeholder")
+        }
+        return report
     }
 
     public static func analyze(snapshot: AdvisorSnapshot, table: AdvisorRefTable, apiKey: String,

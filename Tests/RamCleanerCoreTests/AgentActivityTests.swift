@@ -88,6 +88,37 @@ final class AgentActivityTests: XCTestCase {
         }
     }
 
+    func testUnknownClaudeChatIsStoppableOnlyAloneAndAfterAllItsProcessesAreQuiet() {
+        let unknown = AgentChat(id: "chat", state: .unknown, stateSinceUptime: 0, canStop: false)
+        let claude = AgentActivity(provider: .claude, hostPID: 20, chats: [unknown], connected: true)
+        XCTAssertTrue(claude.canStopUnknownClaudeChat(unknown))
+        XCTAssertFalse(claude.canStop(unknown))
+        let finished = AgentChat(id: "chat", state: .finished, stateSinceUptime: 0)
+        XCTAssertFalse(AgentActivity(provider: .claude, hostPID: 20, chats: [finished], connected: true)
+            .canStopUnknownClaudeChat(finished))
+        XCTAssertFalse(AgentActivity(provider: .codex, hostPID: 20, chats: [unknown], connected: true)
+            .canStopUnknownClaudeChat(unknown))
+        XCTAssertFalse(AgentActivity(provider: .claude, hostPID: 20, chats: [unknown], connected: false)
+            .canStopUnknownClaudeChat(unknown))
+        let other = AgentChat(id: "other", state: .unknown, stateSinceUptime: 0)
+        XCTAssertFalse(AgentActivity(provider: .claude, hostPID: 20, chats: [unknown, other], connected: true)
+            .canStopUnknownClaudeChat(unknown))
+
+        let host = AgentHostSummary(sample: sample(20, path: "/tools/claude"), activity: claude,
+            footprintBytes: 1, processCount: 2, memberPIDs: [20, 21])
+        func quiet(_ seconds: TimeInterval, reliable: Bool = true) -> ProcessActivity {
+            ProcessActivity(idleSeconds: seconds, cpuPercent: 0, reliable: reliable, reason: "")
+        }
+        XCTAssertEqual(host.stoppableUnknownChats(processActivity: [20: quiet(900), 21: quiet(700)],
+            minimumQuietSeconds: 600).map(\.id), ["chat"])
+        XCTAssertEqual(host.quietSeconds(processActivity: [20: quiet(900), 21: quiet(700)]), 700)
+        // A busy worker, a missing observation or an unreliable one keeps the chat.
+        XCTAssertTrue(host.stoppableUnknownChats(processActivity: [20: quiet(900), 21: quiet(30)],
+            minimumQuietSeconds: 600).isEmpty)
+        XCTAssertNil(host.quietSeconds(processActivity: [20: quiet(900)]))
+        XCTAssertNil(host.quietSeconds(processActivity: [20: quiet(900), 21: quiet(900, reliable: false)]))
+    }
+
     func testStaleFutureRecycledAndMalformedReportsAreUnknown() throws {
         try withReport { directory, url in
             XCTAssertFalse(AgentActivityBridge.read(sample(), directory: directory, now: 600)!.connected)

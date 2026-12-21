@@ -10,7 +10,7 @@ final class AdvisorSchedulerTests: XCTestCase {
 
     func testReusesAnalysisForFiveMinutes() {
         var s = AdvisorScheduler()
-        s.started()
+        s.started(now: 1)
         XCTAssertFalse(s.shouldAnalyzeOnOpen(enabled: true, now: 1), "already running")
         s.succeeded(now: 10)
         XCTAssertFalse(s.shouldAnalyzeOnOpen(enabled: true, now: 10 + 299))
@@ -19,16 +19,30 @@ final class AdvisorSchedulerTests: XCTestCase {
 
     func testFailureRetriesOnNextOpenUnlessRateLimited() {
         var s = AdvisorScheduler()
-        s.started(); s.failed(now: 0)
+        s.started(now: 0); s.failed(now: 0)
         XCTAssertTrue(s.shouldAnalyzeOnOpen(enabled: true, now: 1))
-        s.started(); s.failed(now: 1, retryAfter: 120)
+        s.started(now: 1); s.failed(now: 1, retryAfter: 120)
         XCTAssertFalse(s.shouldAnalyzeOnOpen(enabled: true, now: 60))
         XCTAssertTrue(s.shouldAnalyzeOnOpen(enabled: true, now: 121))
     }
 
+    func testRerunsForNewActionsOnlyAfterSuccessAndGap() {
+        var s = AdvisorScheduler()
+        XCTAssertFalse(s.shouldReanalyzeForNewActions(enabled: true, now: 1000), "No analysis yet")
+        s.started(now: 0); s.succeeded(now: 5)
+        XCTAssertFalse(s.shouldReanalyzeForNewActions(enabled: true, now: 59))
+        XCTAssertTrue(s.shouldReanalyzeForNewActions(enabled: true, now: 60))
+        XCTAssertFalse(s.shouldReanalyzeForNewActions(enabled: false, now: 60))
+        s.started(now: 60)
+        XCTAssertFalse(s.shouldReanalyzeForNewActions(enabled: true, now: 200), "Already running")
+        s.failed(now: 61)
+        XCTAssertFalse(s.shouldReanalyzeForNewActions(enabled: true, now: 100), "A failed rerun still waits the gap")
+        XCTAssertTrue(s.shouldReanalyzeForNewActions(enabled: true, now: 120))
+    }
+
     func testResetForgetsLastAnalysis() {
         var s = AdvisorScheduler()
-        s.started(); s.succeeded(now: 0)
+        s.started(now: 0); s.succeeded(now: 0)
         s.reset()
         XCTAssertTrue(s.shouldAnalyzeOnOpen(enabled: true, now: 1))
     }

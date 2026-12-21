@@ -11,8 +11,14 @@ public struct AdvisorScheduler: Sendable {
     public private(set) var inFlight = false
     public private(set) var lastAnalysis: TimeInterval?
     private var retryAfterUntil: TimeInterval = 0
+    private var lastAttempt: TimeInterval?
 
-    public init(freshness: TimeInterval = 5 * 60) { self.freshness = freshness }
+    /// Minimum time after the last attempt (success or failure) before a new action can trigger another one.
+    public var actionRerunGap: TimeInterval
+
+    public init(freshness: TimeInterval = 5 * 60, actionRerunGap: TimeInterval = 60) {
+        self.freshness = freshness; self.actionRerunGap = actionRerunGap
+    }
 
     /// Call when the popover opens. True means start an analysis now.
     public func shouldAnalyzeOnOpen(enabled: Bool, now: TimeInterval) -> Bool {
@@ -21,7 +27,14 @@ public struct AdvisorScheduler: Sendable {
         return now - last >= freshness
     }
 
-    public mutating func started() { inFlight = true }
+    /// Call while the panel is open when an item gained an action since the last analysis.
+    /// Only after a successful analysis, and at most once per `actionRerunGap`.
+    public func shouldReanalyzeForNewActions(enabled: Bool, now: TimeInterval) -> Bool {
+        guard enabled, !inFlight, now >= retryAfterUntil, lastAnalysis != nil else { return false }
+        return now - (lastAttempt ?? 0) >= actionRerunGap
+    }
+
+    public mutating func started(now: TimeInterval) { inFlight = true; lastAttempt = now }
 
     public mutating func succeeded(now: TimeInterval) {
         inFlight = false
@@ -37,6 +50,6 @@ public struct AdvisorScheduler: Sendable {
 
     /// Settings changed (key, model, opt-in): the next open analyzes again.
     public mutating func reset() {
-        inFlight = false; lastAnalysis = nil; retryAfterUntil = 0
+        inFlight = false; lastAnalysis = nil; lastAttempt = nil; retryAfterUntil = 0
     }
 }

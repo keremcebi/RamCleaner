@@ -16,6 +16,10 @@ final class AssistantState {
     private var recommendations = RecommendationPlanner()
     var snoozeUntil: TimeInterval { recommendations.snoozeUntil }
     private var tracker = ActivityTracker()
+    /// Chat processes only, measured by their own CPU and disk activity. Unlike `activity`, an unknown
+    /// chat state does not count as busy here, so a quiet chat whose state the bridge lost can be stopped.
+    private var agentQuietTracker = ActivityTracker()
+    private(set) var agentQuietActivity: [Int32: ProcessActivity] = [:]
     private var developmentIdleTracker = DevelopmentIdleTracker()
     private var awaitingExit: [ProcessIdentity: (bytes: UInt64, time: TimeInterval, actionID: String)] = [:]
     var planner = AutomationPlanner()
@@ -114,6 +118,9 @@ final class AssistantState {
             guard let report = entry.agentActivity, report.connected else { return false }
             return report.chats.isEmpty || report.chats.contains { $0.state != .finished }
         }.map(\.id))
+        let agentPIDs = Set(entries.filter { $0.agentActivity != nil }.map(\.id))
+        agentQuietActivity = agentQuietTracker.update(samples: samples.filter { agentPIDs.contains($0.pid) },
+            foregroundPIDs: foregroundActivity.union(activeTasks), now: now)
         activity = tracker.update(samples: samples,
             foregroundPIDs: foregroundActivity.union(activeTasks).union(busyAgents).union(resumedBuilds), now: now)
         // Shared WebKit has uncertain ownership and is excluded from cleanup.
