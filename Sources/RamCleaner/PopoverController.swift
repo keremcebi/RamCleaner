@@ -53,12 +53,11 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
     private let tabsHeight: CGFloat = 44
     private let footerHeight: CGFloat = 40
     private enum Section: Int, CaseIterable {
-        case memory, chats, highMemory, cleanup
+        case memory, chats, cleanup
         var title: String {
             switch self {
             case .memory: return "Memory"
             case .chats: return "AI chats"
-            case .highMemory: return "High memory"
             case .cleanup: return "Cleanup"
             }
         }
@@ -66,10 +65,16 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
             switch self {
             case .memory: return "memory"
             case .chats: return "chats"
-            case .highMemory: return "high-memory"
             case .cleanup: return "cleanup"
             }
         }
+    }
+    /// Cleanup lists what can be freed first, then large processes RamCleaner keeps, for context.
+    private enum ProcessGroup { case actionable, large }
+    private enum ProcessRow {
+        case header(String)
+        case entry(ProcessEntry, ProcessGroup)
+        var entry: ProcessEntry? { if case let .entry(entry, _) = self { return entry }; return nil }
     }
     private let tabs = NSSegmentedControl()
     private var selectedSection: Section = .memory
@@ -78,14 +83,6 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
                                                         height: ProcessMemoryChart.preferredHeight + 152))
     private let table = NSTableView()
     private let scroll = NSScrollView()
-    private let highMemoryHeading = label("Processes over 500 MB", size: 13, weight: .semibold)
-    private let highMemoryTable = NSTableView()
-    private let highMemoryScroll = NSScrollView()
-    private let highMemoryPageField = label("", size: 10, color: .secondaryLabelColor)
-    private let highMemoryPreviousPage = NSButton()
-    private let highMemoryNextPage = NSButton()
-    private var highMemoryPageIndex = 0
-    private let highMemoryPageSize = 10
     private let processHeading = label("Cleanup", size: 13, weight: .semibold)
     private let agentHeading = label("AI chats", size: 13, weight: .semibold)
     private let agentTable = NSTableView()
@@ -105,18 +102,38 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
     private let nextPage = NSButton()
     private var pageIndex = 0
     private let pageSize = 10
-    private var processRows: [ProcessEntry] = []
-    private var highMemoryRows: [ProcessEntry] = []
+    private var processRows: [ProcessRow] = []
     private var isTrackingAction = false
     private let actionStatus = NSTextField(wrappingLabelWithString: "")
+    private let advisorBarHeight: CGFloat = 36
+    private let advisorLabel = NSTextField(wrappingLabelWithString: "")
+    private let advisorSpinner = NSProgressIndicator()
+    private let applyPlanButton = NSButton(title: "Apply plan", target: nil, action: nil)
+    private var advisorSuggestions: [ProcessIdentity: AdvisorSuggestion] = [:]
+    private var advisorPlan: [AdvisorSuggestion] = []
     private var displayedOpportunities: [OptimizationOpportunity] {
         monitor.cleanupOpportunities
     }
+    /// Everything with an action, largest first. Each process appears once.
     private var displayedProcesses: [ProcessEntry] {
-        let candidates = displayedOpportunities.map(\.entry)
-        let identities = Set(candidates.map { ProcessIdentity($0.sample) })
-        return monitor.manualSimulators.map(\.entry) + candidates + (monitor.manualGradleDaemons + monitor.manualEmulators + monitor.manualLocalhosts)
-            .filter { !identities.contains(ProcessIdentity($0.sample)) }
+        var seen = Set<ProcessIdentity>()
+        let all = monitor.manualSimulators.map(\.entry) + displayedOpportunities.map(\.entry) +
+            monitor.manualGradleDaemons + monitor.manualEmulators + monitor.manualLocalhosts + monitor.manualDevelopmentTools
+        return all.filter { seen.insert(ProcessIdentity($0.sample)).inserted }.sorted {
+            let left = displayedBytes($0), right = displayedBytes($1)
+            return left != right ? left > right : $0.id < $1.id
+        }
+    }
+    /// Processes over 500 MB that have no action, shown below the actionable ones.
+    private var largeProcesses: [ProcessEntry] {
+        let actionable = Set(displayedProcesses.map { ProcessIdentity($0.sample) })
+        return monitor.highMemoryProcesses.filter { !actionable.contains(ProcessIdentity($0.sample)) }
+    }
+    private var orderedProcesses: [(entry: ProcessEntry, group: ProcessGroup)] {
+        displayedProcesses.map { ($0, .actionable) } + largeProcesses.map { ($0, .large) }
+    }
+    private func displayedBytes(_ entry: ProcessEntry) -> UInt64 {
+        monitor.simulator(for: entry)?.memoryBytes ?? entry.memoryBytes
     }
 
     init(monitor: MemoryMonitor, screen: NSScreen? = NSScreen.main) {
@@ -170,21 +187,6 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
         stopIdleChatsButton.target = self
         stopIdleChatsButton.action = #selector(stopIdleAgentChats)
         content.addSubview(stopIdleChatsButton)
-        add(highMemoryHeading, NSRect(x: 20, y: 253, width: PopoverLayout.contentWidth, height: 26))
-        configureTable(highMemoryTable, in: highMemoryScroll)
-        content.addSubview(highMemoryScroll)
-        highMemoryPreviousPage.image = NSImage(systemSymbolName: "chevron.left", accessibilityDescription: "Previous processes over 500 MB")
-        highMemoryPreviousPage.isBordered = false
-        highMemoryPreviousPage.target = self
-        highMemoryPreviousPage.action = #selector(showPreviousHighMemoryPage)
-        add(highMemoryPreviousPage, NSRect(x: 20, y: 0, width: 26, height: 22))
-        highMemoryNextPage.image = NSImage(systemSymbolName: "chevron.right", accessibilityDescription: "Next processes over 500 MB")
-        highMemoryNextPage.isBordered = false
-        highMemoryNextPage.target = self
-        highMemoryNextPage.action = #selector(showNextHighMemoryPage)
-        add(highMemoryNextPage, NSRect(x: PopoverLayout.width - 46, y: 0, width: 26, height: 22))
-        highMemoryPageField.alignment = .center
-        add(highMemoryPageField, NSRect(x: 70, y: 0, width: PopoverLayout.width - 140, height: 16))
         add(processHeading, NSRect(x: 20, y: 253, width: PopoverLayout.contentWidth, height: 26))
 
         configureTable(table, in: scroll)
@@ -201,6 +203,22 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
         add(nextPage, NSRect(x: PopoverLayout.width - 46, y: 473, width: 26, height: 22))
         pageField.alignment = .center
         add(pageField, NSRect(x: 70, y: 478, width: PopoverLayout.width - 140, height: 16))
+        advisorLabel.font = .systemFont(ofSize: 11)
+        advisorLabel.maximumNumberOfLines = 2
+        advisorLabel.lineBreakMode = .byTruncatingTail
+        advisorLabel.isSelectable = true
+        content.addSubview(advisorLabel)
+        advisorSpinner.style = .spinning
+        advisorSpinner.controlSize = .small
+        advisorSpinner.isIndeterminate = true
+        advisorSpinner.isDisplayedWhenStopped = false
+        advisorSpinner.setAccessibilityLabel("Claude is analyzing")
+        content.addSubview(advisorSpinner)
+        applyPlanButton.bezelStyle = .rounded
+        applyPlanButton.controlSize = .small
+        applyPlanButton.target = self
+        applyPlanButton.action = #selector(applyAdvisorPlan)
+        content.addSubview(applyPlanButton)
         actionStatus.font = .systemFont(ofSize: 11)
         actionStatus.textColor = .secondaryLabelColor
         actionStatus.maximumNumberOfLines = 2
@@ -262,44 +280,58 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
         } else {
             refreshSpinner.stopAnimation(nil)
         }
-        rebuildHighMemoryRows()
+        updateAdvisor()
         rebuildProcessRows()
         updateAgentChats()
         agentTable.reloadData()
-        highMemoryTable.reloadData()
         table.reloadData()
-        highMemoryTable.noteHeightOfRows(withIndexesChanged: IndexSet(integersIn: 0..<highMemoryRows.count))
         table.noteHeightOfRows(withIndexesChanged: IndexSet(integersIn: 0..<processRows.count))
         layoutContent()
     }
 
-    private func rebuildHighMemoryRows() {
-        let ordered = monitor.highMemoryProcesses
-        highMemoryPageIndex = min(highMemoryPageIndex, max(0, (ordered.count - 1) / highMemoryPageSize))
-        let start = min(highMemoryPageIndex * highMemoryPageSize, ordered.count)
-        let end = min(start + highMemoryPageSize, ordered.count)
-        highMemoryRows = Array(ordered[start..<end])
-        highMemoryPreviousPage.isEnabled = highMemoryPageIndex > 0
-        highMemoryNextPage.isEnabled = end < ordered.count
-        highMemoryPageField.stringValue = ordered.isEmpty ? "" : "\(start + 1)–\(end) of \(ordered.count) processes"
-        let totalBytes = ordered.reduce(UInt64(0)) { total, entry in
-            let (sum, overflow) = total.addingReportingOverflow(entry.memoryBytes)
+    private func totalBytes(_ entries: [ProcessEntry]) -> UInt64 {
+        entries.reduce(UInt64(0)) { total, entry in
+            let (sum, overflow) = total.addingReportingOverflow(displayedBytes(entry))
             return overflow ? .max : sum
         }
-        highMemoryHeading.stringValue = "Processes over 500 MB (\(ordered.count) · \(MemoryFormatting.bytes(totalBytes)))"
     }
 
+    private func groupTitle(_ group: ProcessGroup, actionable: [ProcessEntry], large: [ProcessEntry]) -> String {
+        switch group {
+        case .actionable: return "Can free (\(actionable.count) · \(MemoryFormatting.bytes(totalBytes(actionable))))"
+        case .large: return "Other processes over 500 MB (\(large.count) · \(MemoryFormatting.bytes(totalBytes(large))))"
+        }
+    }
+
+    /// Pages count processes only; a group heading starts each group on every page it appears on.
     private func rebuildProcessRows() {
         processRows.removeAll(keepingCapacity: true)
-        let ordered = displayedProcesses
+        let actionable = displayedProcesses
+        let large = largeProcesses
+        let ordered = actionable.map { ($0, ProcessGroup.actionable) } + large.map { ($0, ProcessGroup.large) }
         pageIndex = min(pageIndex, max(0, (ordered.count - 1) / pageSize))
         let start = min(pageIndex * pageSize, ordered.count)
         let end = min(start + pageSize, ordered.count)
-        let visible = ordered[start..<end]
         previousPage.isEnabled = pageIndex > 0
         nextPage.isEnabled = end < ordered.count
-        pageField.stringValue = ordered.isEmpty ? "No idle cleanup candidates" : "\(start + 1)–\(end) of \(ordered.count) items"
-        processRows = Array(visible)
+        pageField.stringValue = ordered.isEmpty ? "" : "\(start + 1)–\(end) of \(ordered.count) processes"
+        var group: ProcessGroup?
+        for (entry, entryGroup) in ordered[start..<end] {
+            if entryGroup != group {
+                processRows.append(.header(groupTitle(entryGroup, actionable: actionable, large: large)))
+                group = entryGroup
+            }
+            processRows.append(.entry(entry, entryGroup))
+        }
+    }
+
+    private func pageAndRow(ofPID pid: Int32) -> (page: Int, entry: ProcessEntry)? {
+        guard let index = orderedProcesses.firstIndex(where: { $0.entry.id == pid }) else { return nil }
+        return (index / pageSize, orderedProcesses[index].entry)
+    }
+
+    private func tableRow(ofPID pid: Int32) -> Int? {
+        processRows.firstIndex { $0.entry?.id == pid }
     }
 
     @objc private func changeSection() {
@@ -352,30 +384,136 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
             agentScroll.frame = NSRect(x: 20, y: 30, width: PopoverLayout.contentWidth,
                                       height: max(0, bodyHeight - 30 - statusHeight))
             if agentRows.isEmpty { showEmptyState("No AI chats detected") }
-        case .highMemory:
-            highMemoryHeading.isHidden = false
-            highMemoryHeading.frame = NSRect(x: 20, y: 0, width: PopoverLayout.contentWidth, height: 26)
-            highMemoryScroll.isHidden = highMemoryRows.isEmpty
-            highMemoryScroll.frame = NSRect(x: 20, y: 30, width: PopoverLayout.contentWidth,
-                                           height: max(0, bodyHeight - 60))
-            if highMemoryRows.isEmpty {
-                showEmptyState("No processes using over 500 MB")
-            } else {
-                layoutPaging(previous: highMemoryPreviousPage, next: highMemoryNextPage,
-                             field: highMemoryPageField, y: bodyHeight - 24)
-            }
         case .cleanup:
             processHeading.isHidden = false
             processHeading.frame = NSRect(x: 20, y: 0, width: PopoverLayout.contentWidth, height: 26)
+            let listY = layoutAdvisorBar()
             scroll.isHidden = processRows.isEmpty
-            scroll.frame = NSRect(x: 20, y: 30, width: PopoverLayout.contentWidth,
-                                  height: max(0, bodyHeight - 60))
+            scroll.frame = NSRect(x: 20, y: listY, width: PopoverLayout.contentWidth,
+                                  height: max(0, bodyHeight - listY - 30))
             if processRows.isEmpty {
-                showEmptyState("No idle cleanup candidates")
+                showEmptyState("Nothing to free, and no process is using over 500 MB")
             } else {
                 layoutPaging(previous: previousPage, next: nextPage, field: pageField, y: bodyHeight - 24)
             }
         }
+    }
+
+    private func updateAdvisor() {
+        let resolution = monitor.advisorResolution()
+        advisorSuggestions = Dictionary((resolution?.suggestions ?? []).map { ($0.target.rootIdentity, $0) },
+                                        uniquingKeysWith: { first, _ in first })
+        advisorPlan = resolution?.plan ?? []
+        advisorLabel.textColor = .secondaryLabelColor
+        applyPlanButton.isHidden = true
+        switch monitor.advisor.status {
+        case .needsKey:
+            advisorLabel.stringValue = "Add a Claude API key in Settings › Claude analysis… to get an explanation and verdict for each process."
+        case .off, .idle:
+            advisorLabel.stringValue = ""
+        case .analyzing:
+            advisorLabel.stringValue = resolution == nil ? "Claude is analyzing your processes…" : "Claude is updating its analysis…"
+        case .ready:
+            advisorLabel.stringValue = ""
+        case .failed(let message):
+            advisorLabel.stringValue = "Claude analysis failed. \(message)"
+            advisorLabel.textColor = .systemRed
+        }
+        advisorLabel.toolTip = advisorLabel.stringValue
+        if !advisorPlan.isEmpty {
+            let bytes = advisorPlan.reduce(UInt64(0)) { $0 + $1.memoryBytes }
+            applyPlanButton.title = "Apply plan (\(advisorPlan.count) · \(MemoryFormatting.bytes(bytes)))"
+            applyPlanButton.toolTip = "Stop the items Claude is confident about. RamCleaner checks each one again first."
+            applyPlanButton.isHidden = false
+        }
+        if monitor.advisor.status == .analyzing { advisorSpinner.startAnimation(nil) } else { advisorSpinner.stopAnimation(nil) }
+    }
+
+    /// Places the Claude bar under the section heading and returns where the list starts.
+    private func layoutAdvisorBar() -> CGFloat {
+        let visible = !advisorLabel.stringValue.isEmpty || monitor.advisor.status == .analyzing || !advisorPlan.isEmpty
+        advisorLabel.isHidden = !visible
+        advisorSpinner.isHidden = !visible || monitor.advisor.status != .analyzing
+        applyPlanButton.isHidden = !visible || advisorPlan.isEmpty
+        guard visible else { return 30 }
+        let buttonWidth: CGFloat = applyPlanButton.isHidden ? 0 : 190
+        let spinnerWidth: CGFloat = advisorSpinner.isHidden ? 0 : 22
+        advisorSpinner.frame = NSRect(x: 20, y: 30 + (advisorBarHeight - 16) / 2, width: 16, height: 16)
+        let labelWidth = PopoverLayout.contentWidth - spinnerWidth - buttonWidth - (buttonWidth > 0 ? 8 : 0)
+        let labelHeight = min(advisorBarHeight, wrappedDetailHeight(advisorLabel.stringValue, width: labelWidth - 4) + 4)
+        advisorLabel.frame = NSRect(x: 20 + spinnerWidth, y: 30 + (advisorBarHeight - labelHeight) / 2,
+                                    width: labelWidth, height: labelHeight)
+        applyPlanButton.frame = NSRect(x: 20 + PopoverLayout.contentWidth - buttonWidth, y: 30 + (advisorBarHeight - 24) / 2,
+                                       width: buttonWidth, height: 24)
+        return 30 + advisorBarHeight + 4
+    }
+
+    private func advice(for identity: ProcessIdentity) -> (text: String, color: NSColor)? {
+        guard let suggestion = advisorSuggestions[identity] else { return nil }
+        var text = "Claude · \(suggestion.verdict.label): \(suggestion.explanation)"
+        if let reason = suggestion.disabledReason { text += " (\(reason))" }
+        let color: NSColor
+        switch suggestion.verdict {
+        case .stop, .restart: color = .systemGreen
+        case .askUser: color = .systemOrange
+        case .keep: color = .secondaryLabelColor
+        }
+        return (text, color)
+    }
+
+    private func adviceHeight(for identity: ProcessIdentity) -> CGFloat {
+        guard let advice = advice(for: identity) else { return 0 }
+        // Text fields need a few points beyond the measured text, or the last wrapped line is clipped.
+        return wrappedDetailHeight(advice.text, width: PopoverLayout.contentWidth - 24) + 6
+    }
+
+    private func applyAdvice(to cell: AppRowView, identity: ProcessIdentity) {
+        if let advice = advice(for: identity) {
+            cell.adviceField.stringValue = advice.text
+            cell.adviceField.textColor = advice.color
+            cell.adviceField.toolTip = advice.text
+            cell.adviceField.isHidden = false
+            cell.adviceHeight = adviceHeight(for: identity) - 2
+        } else {
+            cell.adviceField.stringValue = ""
+            cell.adviceField.isHidden = true
+            cell.adviceHeight = 0
+        }
+    }
+
+    private func advisorName(_ suggestion: AdvisorSuggestion) -> String {
+        switch suggestion.target {
+        case .simulator(let deviceID, _):
+            return monitor.manualSimulators.first { $0.id == deviceID }.map { "iOS Simulator · \($0.name)" } ?? "iOS Simulator"
+        case .process(let identity):
+            return monitor.advisorEntry(identity).map { "\($0.category.rawValue) · \($0.title)" } ?? "Process"
+        case .agentChat:
+            return "AI chat"
+        }
+    }
+
+    @objc private func applyAdvisorPlan() {
+        let plan = monitor.advisorResolution()?.plan ?? []
+        guard !plan.isEmpty else { update(); return }
+        let bytes = plan.reduce(UInt64(0)) { $0 + $1.memoryBytes }
+        let alert = NSAlert()
+        alert.messageText = "Stop \(plan.count) item\(plan.count == 1 ? "" : "s") to free about \(MemoryFormatting.bytes(bytes))?"
+        alert.informativeText = plan.map {
+            "• \(advisorName($0)) (\(MemoryFormatting.bytes($0.memoryBytes))): \($0.explanation)"
+        }.joined(separator: "\n") + "\n\nEach item uses its own Stop or Quit action, and RamCleaner checks it again first. Ongoing work in these items will end."
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Stop \(plan.count)")
+        guard alert.runModal() == .alertSecondButtonReturn else { return }
+        // Re-resolve after the modal: anything that changed while it was open is skipped.
+        let current = monitor.advisorResolution()?.plan ?? []
+        let applied = current.filter { suggestion in
+            plan.contains { $0.ref == suggestion.ref } && monitor.performAdvisorAction(suggestion)
+        }.count
+        monitor.actionMessage = applied == plan.count
+            ? "Applied Claude's plan: stopping \(applied) item\(applied == 1 ? "" : "s")."
+            : "Applied \(applied) of \(plan.count) suggestions; the rest changed since the analysis."
+        update()
     }
 
     private func showEmptyState(_ message: String) {
@@ -401,12 +539,10 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
     func selectAssistant(processID: Int32? = nil) {
         _ = view
         pageIndex = 0
-        if let processID, let index = displayedProcesses.firstIndex(where: { $0.id == processID }) {
-            pageIndex = index / pageSize
-        }
+        if let processID, let found = pageAndRow(ofPID: processID) { pageIndex = found.page }
         selectedSection = .cleanup
         update()
-        if let processID, let row = processRows.firstIndex(where: { $0.id == processID }) {
+        if let processID, let row = tableRow(ofPID: processID) {
             table.scrollRowToVisible(row)
         }
     }
@@ -441,13 +577,11 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
                   content.subviews.filter({ !$0.isHidden }).allSatisfy({ content.bounds.contains($0.frame) }),
                   memoryCard.isHidden == (section != .memory),
                   agentHeading.isHidden == (section != .chats),
-                  highMemoryHeading.isHidden == (section != .highMemory),
                   processHeading.isHidden == (section != .cleanup) else { return false }
             let activeScroll: NSScrollView?
             switch section {
             case .memory: activeScroll = nil
             case .chats: activeScroll = agentRows.isEmpty ? nil : agentScroll
-            case .highMemory: activeScroll = highMemoryRows.isEmpty ? nil : highMemoryScroll
             case .cleanup: activeScroll = processRows.isEmpty ? nil : scroll
             }
             if let activeScroll, let document = activeScroll.documentView {
@@ -463,23 +597,23 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
 
     func prepareForClose() {
         refreshSpinner.stopAnimation(nil)
-        for processTable in [table, highMemoryTable] {
-            for row in 0..<processTable.numberOfRows {
-                (processTable.view(atColumn: 0, row: row, makeIfNecessary: false) as? AppRowView)?.quitSpinner.stopAnimation(nil)
-            }
+        for row in 0..<table.numberOfRows {
+            (table.view(atColumn: 0, row: row, makeIfNecessary: false) as? AppRowView)?.quitSpinner.stopAnimation(nil)
         }
     }
 
     /// Explicit diagnostic opt-in: exercise the same button action as a user click.
     /// Ordinary smoke tests use sendStop: false and never send a stop request.
     func exerciseDevelopmentStop(pid: Int32, sendStop: Bool = true) -> ProcessSample? {
-        guard let entry = displayedProcesses.first(where: { $0.id == pid }),
-              entry.canManuallyStopGradle || entry.canManuallyStopEmulator || entry.canManuallyStopLocalhost,
-              let index = displayedProcesses.firstIndex(where: { $0.id == pid }) else { return nil }
-        pageIndex = index / pageSize
+        guard let found = pageAndRow(ofPID: pid),
+              displayedProcesses.contains(where: { $0.id == pid }) else { return nil }
+        let entry = found.entry
+        guard entry.canManuallyStopGradle || entry.canManuallyStopEmulator || entry.canManuallyStopLocalhost ||
+              monitor.canStopDevelopmentTool(entry) else { return nil }
+        pageIndex = found.page
         selectedSection = .cleanup
         update()
-        guard let row = processRows.firstIndex(where: { $0.id == pid }),
+        guard let row = tableRow(ofPID: pid),
               let cell = table.view(atColumn: 0, row: row, makeIfNecessary: true) as? AppRowView,
               !cell.quitButton.isHidden, cell.quitButton.isEnabled,
               cell.quitButton.acceptsFirstMouse(for: nil) else { return nil }
@@ -527,71 +661,48 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
         if table.numberOfRows > 0 { table.scrollRowToVisible(0) }
     }
 
-    @objc private func showPreviousHighMemoryPage() {
-        highMemoryPageIndex = max(0, highMemoryPageIndex - 1)
-        update()
-        if highMemoryTable.numberOfRows > 0 { highMemoryTable.scrollRowToVisible(0) }
-    }
-
-    @objc private func showNextHighMemoryPage() {
-        guard highMemoryNextPage.isEnabled else { return }
-        highMemoryPageIndex += 1
-        update()
-        if highMemoryTable.numberOfRows > 0 { highMemoryTable.scrollRowToVisible(0) }
-    }
-
-    /// Exercise filtered process paging and ranking during the CLI smoke check, without signaling a process.
+    /// Exercise grouped process paging and ranking during the CLI smoke check, without signaling a process.
     func validateNavigation() -> Bool {
         _ = view
         let originalPage = pageIndex
-        let originalHighMemoryPage = highMemoryPageIndex
         let originalSection = selectedSection
         defer {
             pageIndex = originalPage
-            highMemoryPageIndex = originalHighMemoryPage
             selectedSection = originalSection
             update()
         }
         pageIndex = 0
-        highMemoryPageIndex = 0
-        selectedSection = .highMemory
-        update()
-        var highMemoryRemaining = monitor.highMemoryProcesses.map(\.id)
-        repeat {
-            guard highMemoryTable.numberOfRows == highMemoryRows.count,
-                  highMemoryRows.count <= highMemoryPageSize,
-                  !highMemoryHeading.isHidden,
-                  highMemoryScroll.isHidden == highMemoryRows.isEmpty,
-                  highMemoryRows.allSatisfy({ $0.memoryBytes > ProcessInventory.highMemoryThresholdBytes &&
-                      monitor.processOrigins[ProcessIdentity($0.sample)] != nil }) else { return false }
-            for entry in highMemoryRows {
-                guard highMemoryRemaining.first == entry.id else { return false }
-                highMemoryRemaining.removeFirst()
-            }
-            guard highMemoryNextPage.isEnabled else { break }
-            guard highMemoryRows.count == highMemoryPageSize else { return false }
-            let previousIndex = highMemoryPageIndex
-            showNextHighMemoryPage()
-            guard highMemoryPageIndex == previousIndex + 1, pageIndex == 0 else { return false }
-        } while true
-        guard highMemoryRemaining.isEmpty else { return false }
-        while highMemoryPreviousPage.isEnabled {
-            let previousIndex = highMemoryPageIndex
-            showPreviousHighMemoryPage()
-            guard highMemoryPageIndex == previousIndex - 1, pageIndex == 0 else { return false }
-        }
-        guard highMemoryPageIndex == 0 else { return false }
         selectedSection = .cleanup
         update()
-        var ranked = displayedProcesses.map(\.id)
+        let actionable = displayedProcesses
+        // Actionable rows come first, largest first; large rows have no action and are all over 500 MB.
+        guard zip(actionable, actionable.dropFirst()).allSatisfy({ displayedBytes($0) >= displayedBytes($1) }),
+              largeProcesses.allSatisfy({ $0.memoryBytes > ProcessInventory.highMemoryThresholdBytes }) else { return false }
+        var ranked = orderedProcesses.map(\.entry.id)
         repeat {
-            guard table.numberOfRows == processRows.count else { return false }
-            for entry in processRows {
-                guard ranked.first == entry.id else { return false }
-                if let device = monitor.simulator(for: entry) {
-                    guard let row = processRows.firstIndex(where: { $0.id == entry.id }),
-                          let cell = table.view(atColumn: 0, row: row, makeIfNecessary: true) as? AppRowView,
-                          cell.quitButton.title == "Shut down", !cell.quitButton.isHidden,
+            guard table.numberOfRows == processRows.count,
+                  processRows.compactMap(\.entry).count <= pageSize,
+                  !processHeading.isHidden,
+                  scroll.isHidden == processRows.isEmpty else { return false }
+            var previousGroup: ProcessGroup?
+            for (row, item) in processRows.enumerated() {
+                guard case let .entry(entry, group) = item else {
+                    // A heading always starts a group.
+                    guard processRows.indices.contains(row + 1),
+                          case let .entry(_, next) = processRows[row + 1], next != previousGroup else { return false }
+                    continue
+                }
+                if previousGroup != group {
+                    guard row > 0, case .header = processRows[row - 1] else { return false }
+                }
+                guard ranked.first == entry.id,
+                      let cell = table.view(atColumn: 0, row: row, makeIfNecessary: true) as? AppRowView else { return false }
+                previousGroup = group
+                if group == .large {
+                    guard cell.quitButton.isHidden, !cell.originField.isHidden,
+                          monitor.processOrigins[ProcessIdentity(entry.sample)] != nil else { return false }
+                } else if let device = monitor.simulator(for: entry) {
+                    guard cell.quitButton.title == "Shut down", !cell.quitButton.isHidden,
                           cell.quitButton.isEnabled, cell.quitButton.menu == nil,
                           cell.quitButton.simulator?.id == device.id,
                           cell.quitButton.acceptsFirstMouse(for: nil),
@@ -601,6 +712,9 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
                     let sameCell = table.view(atColumn: 0, row: row, makeIfNecessary: true) as? AppRowView
                     cell.quitButton.onTrackingChange?(false)
                     guard sameCell === cell else { return false }
+                } else if entry.developmentTool != nil, monitor.canStopDevelopmentTool(entry) {
+                    guard cell.quitButton.title == "Stop", cell.quitButton.menu == nil,
+                          !cell.originField.isHidden else { return false }
                 }
                 ranked.removeFirst()
             }
@@ -619,8 +733,7 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
     }
 
     func numberOfRows(in tableView: NSTableView) -> Int {
-        if tableView === agentTable { return agentRows.count }
-        return tableView === highMemoryTable ? highMemoryRows.count : processRows.count
+        tableView === agentTable ? agentRows.count : processRows.count
     }
 
     func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool { false }
@@ -719,6 +832,9 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
         }
         if let development = entry.developmentActivity { labels.append(development.label) }
         if let activity, !entry.canManuallyStopEmulator { labels.append(activity.idleLabel) }
+        if let tool = entry.developmentTool, monitor.canStopDevelopmentTool(entry) {
+            labels.append("\(tool.name) · manual stop")
+        }
         if let agent = entry.agentActivity, !entry.canManuallyStopEmulator { labels.append(agent.label) }
         if activity != nil,
            let opportunity = monitor.assistant.opportunities.first(where: { $0.id == entry.id }),
@@ -728,7 +844,16 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
         return labels.joined(separator: " · ")
     }
 
+    /// Large rows explain where a process came from; so do idle developer helpers found among them.
+    private func showsOrigin(_ entry: ProcessEntry, _ group: ProcessGroup) -> Bool {
+        group == .large || (entry.developmentTool != nil && monitor.processOrigins[ProcessIdentity(entry.sample)] != nil)
+    }
+
     private func rowHeight(for entry: ProcessEntry, showsOrigin: Bool = false) -> CGFloat {
+        baseRowHeight(for: entry, showsOrigin: showsOrigin) + adviceHeight(for: ProcessIdentity(entry.sample))
+    }
+
+    private func baseRowHeight(for entry: ProcessEntry, showsOrigin: Bool) -> CGFloat {
         if !showsOrigin, monitor.simulator(for: entry) != nil { return AppRowView.idleRowHeight }
         let activity = activityText(for: entry)
         if showsOrigin {
@@ -742,9 +867,11 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
 
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
         if tableView === agentTable { return AgentRowView.rowHeight }
-        let rows = tableView === highMemoryTable ? highMemoryRows : processRows
-        guard rows.indices.contains(row) else { return AppRowView.singleRowHeight }
-        return rowHeight(for: rows[row], showsOrigin: tableView === highMemoryTable)
+        guard processRows.indices.contains(row) else { return AppRowView.singleRowHeight }
+        switch processRows[row] {
+        case .header: return GroupHeaderView.rowHeight
+        case let .entry(entry, group): return rowHeight(for: entry, showsOrigin: showsOrigin(entry, group))
+        }
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
@@ -778,12 +905,23 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
                 "Individual Stop is unavailable. Enable the updated AI chat bridge and reopen the chat; unknown activity or missing turn information cannot be targeted."
             return cell
         }
-        let rows = tableView === highMemoryTable ? highMemoryRows : processRows
-        guard rows.indices.contains(row) else { return nil }
-        let entry = rows[row]
-        if tableView === table, let device = monitor.simulator(for: entry) {
+        guard processRows.indices.contains(row) else { return nil }
+        let entry: ProcessEntry, group: ProcessGroup
+        switch processRows[row] {
+        case let .header(title):
+            let identifier = NSUserInterfaceItemIdentifier("group-header")
+            let cell = (tableView.makeView(withIdentifier: identifier, owner: self) as? GroupHeaderView) ?? GroupHeaderView()
+            cell.identifier = identifier
+            cell.titleField.stringValue = title
+            return cell
+        case let .entry(rowEntry, rowGroup):
+            entry = rowEntry
+            group = rowGroup
+        }
+        if group == .actionable, let device = monitor.simulator(for: entry) {
             return simulatorCell(device, in: tableView)
         }
+        let withOrigin = showsOrigin(entry, group)
         let identifier = NSUserInterfaceItemIdentifier("app-row")
         let cell = (tableView.makeView(withIdentifier: identifier, owner: self) as? AppRowView) ?? AppRowView()
         cell.identifier = identifier
@@ -794,8 +932,8 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
             if !tracking { self?.update() }
         }
         let origin = monitor.processOrigins[ProcessIdentity(entry.sample)] ?? .unavailable
-        cell.originField.isHidden = tableView !== highMemoryTable
-        cell.originField.stringValue = tableView === highMemoryTable ? origin.message : ""
+        cell.originField.isHidden = !withOrigin
+        cell.originField.stringValue = withOrigin ? origin.message : ""
         cell.originField.toolTip = origin.evidence
         cell.nameField.stringValue = entry.blenderActivity.map { "\(entry.category.rawValue) — \($0.label)" } ?? "\(entry.category.rawValue) · \(entry.title)"
         if let development = entry.developmentActivity, development.kind == .headlessAndroidEmulator {
@@ -806,12 +944,13 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
         cell.detailField.toolTip = entry.detail
         let opportunity = monitor.assistant.opportunities.first(where: { $0.id == entry.id })
         cell.activityField.stringValue = activityText(for: entry)
-        cell.activityField.isHidden = cell.activityField.stringValue.isEmpty || tableView === highMemoryTable
+        cell.activityField.isHidden = cell.activityField.stringValue.isEmpty || withOrigin
         if entry.agentActivity?.connected == true,
            entry.agentActivity?.chats.contains(where: { $0.state == .working }) == true {
             cell.activityField.textColor = .systemYellow
         } else {
-            cell.activityField.textColor = entry.canManuallyStopLocalhost || entry.developmentActivity?.blocksCleanup == false ? .secondaryLabelColor : .systemRed
+            cell.activityField.textColor = entry.canManuallyStopLocalhost || entry.developmentActivity?.blocksCleanup == false ||
+                monitor.canStopDevelopmentTool(entry) ? .secondaryLabelColor : .systemRed
         }
         if let opportunity {
             cell.activityField.toolTip = "\(opportunity.reason)\n\(opportunity.activity.reason)\nCPU: \(opportunity.activity.cpuPercent.map { String(format: "%.2f%%", $0) } ?? "learning")\n\(entry.category.rawValue) · Low activity cannot detect unsaved work or waiting network tasks."
@@ -826,7 +965,10 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
         if let development = entry.developmentActivity {
             cell.activityField.toolTip = development.explanation + "\n" + (cell.activityField.toolTip ?? "")
         }
-        if tableView === highMemoryTable {
+        if let tool = entry.developmentTool, monitor.canStopDevelopmentTool(entry) {
+            cell.activityField.toolTip = tool.explanation + "\n" + (cell.activityField.toolTip ?? "")
+        }
+        if withOrigin {
             let detail = NSMutableAttributedString(string: origin.message, attributes: [
                 .font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor,
             ])
@@ -868,8 +1010,16 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
             cell.quitButton.isHidden = !monitor.canStopLocalhost(entry)
             cell.activityField.textColor = .secondaryLabelColor
             cell.activityField.toolTip = cell.quitButton.toolTip
+        } else if let tool = entry.developmentTool, monitor.canStopDevelopmentTool(entry) {
+            cell.quitButton.title = "Stop"
+            cell.quitButton.toolTip = tool.explanation + " Idle for \(Int(IdleDevelopmentTool.minimumIdleSeconds / 60))+ minutes. RamCleaner checks it is still idle before stopping, and force quits after 20 seconds only if it stays idle."
+            cell.quitButton.menu = nil
+            cell.quitButton.isHidden = false
         }
+        // Large rows are context only; anything stoppable is listed under Can free.
+        if group == .large { cell.quitButton.isHidden = true }
         cell.setQuitting(monitor.isQuitting(entry.sample), name: entry.title)
+        applyAdvice(to: cell, identity: ProcessIdentity(entry.sample))
         cell.needsLayout = true
         return cell
     }
@@ -902,6 +1052,7 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
         }
         cell.quitButton.isHidden = false
         cell.setQuitting(monitor.isQuitting(device.root), name: device.name)
+        applyAdvice(to: cell, identity: ProcessIdentity(device.root))
         cell.needsLayout = true
         return cell
     }
@@ -917,6 +1068,7 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
         if entry.canManuallyStopEmulator { monitor.stopEmulator(entry) }
         else if entry.canManuallyStopGradle { monitor.stopGradle(entry) }
         else if entry.canManuallyStopLocalhost { monitor.stopLocalhost(entry) }
+        else if entry.developmentTool != nil { monitor.stopDevelopmentTool(entry) }
         else { monitor.quit(entry) }
     }
 
@@ -968,6 +1120,7 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
         item("Export history…", action: #selector(exportHistory))
         item("Delete saved history…", action: #selector(clearHistory))
         menu.addItem(.separator())
+        item("Claude analysis…", action: #selector(showClaudeSettings))
         item("Optimization settings…", action: #selector(showAssistantSettings))
         item("Snooze optimization for 15 minutes", action: #selector(snoozeAssistant))
         item("Revoke all automation permissions", action: #selector(revokeAutomation))
@@ -1054,6 +1207,55 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
         alert.addButton(withTitle: "Done")
         alert.runModal()
     }
+    @objc private func showClaudeSettings() {
+        let advisor = monitor.advisor
+        let alert = NSAlert()
+        alert.messageText = "Claude analysis"
+        alert.informativeText = """
+        Each time you open RamCleaner, it sends a summary of your largest processes to Claude through the Anthropic API \
+        and shows a verdict and explanation on each row. It runs at most once every 5 minutes, at about 5¢ per analysis \
+        on your API account.
+
+        Sent: app and process names, executable names, project folders (home folder shown as ~), listening ports, \
+        memory, CPU, idle time and memory pressure. Not sent: PIDs, file contents, environment variables or \
+        command-line arguments.
+
+        Claude never stops anything by itself. Stopping uses RamCleaner's existing buttons and safety checks.
+        """
+        let view = NSView(frame: NSRect(x: 0, y: 0, width: 380, height: 78))
+        let keyField = NSSecureTextField(frame: NSRect(x: 0, y: 48, width: 380, height: 24))
+        keyField.placeholderString = advisor.hasKey ? "Saved in Keychain. Paste a new key to replace it." : "Claude API key (sk-ant-…)"
+        keyField.setAccessibilityLabel("Claude API key")
+        let auto = NSButton(checkboxWithTitle: "Analyze automatically when RamCleaner opens", target: nil, action: nil)
+        auto.frame = NSRect(x: 0, y: 18, width: 380, height: 22)
+        auto.state = advisor.autoAnalyze ? .on : .off
+        let hint = label("Create a key at platform.claude.com › API keys.", size: 10, color: .secondaryLabelColor)
+        hint.frame = NSRect(x: 0, y: 0, width: 380, height: 16)
+        [keyField, auto, hint].forEach(view.addSubview)
+        alert.accessoryView = view
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Cancel")
+        if advisor.hasKey { alert.addButton(withTitle: "Remove Key") }
+        alert.window.initialFirstResponder = keyField
+        switch alert.runModal() {
+        case .alertFirstButtonReturn:
+            let newKey = keyField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !newKey.isEmpty, !advisor.setKey(newKey) {
+                monitor.actionMessage = "Could not save the Claude API key to the Keychain."
+                return
+            }
+            advisor.autoAnalyze = auto.state == .on
+            monitor.actionMessage = advisor.enabled ? "Claude analysis is on." : "Claude analysis is off."
+            monitor.restartAdvisor()
+        case .alertThirdButtonReturn:
+            _ = advisor.setKey(nil)
+            monitor.actionMessage = "Claude API key removed."
+            monitor.restartAdvisor()
+        default:
+            break
+        }
+    }
+
     @objc private func showAssistantActions() {
         let alert = NSAlert()
         alert.messageText = "Recent automatic actions"
@@ -1162,6 +1364,21 @@ private final class AgentRowView: NSTableCellView {
     }
 }
 
+private final class GroupHeaderView: NSTableCellView {
+    static let rowHeight: CGFloat = 26
+    let titleField = label("", size: 11, weight: .semibold, color: .secondaryLabelColor)
+
+    init() {
+        super.init(frame: NSRect(x: 0, y: 0, width: PopoverLayout.contentWidth - 5, height: Self.rowHeight))
+        addSubview(titleField)
+    }
+    required init?(coder: NSCoder) { fatalError("Programmatic UI") }
+    override func layout() {
+        super.layout()
+        titleField.frame = NSRect(x: 0, y: 2, width: max(0, bounds.width - 4), height: 16)
+    }
+}
+
 private final class AppQuitButton: NSButton {
     var entry: ProcessEntry?
     var simulator: SimulatorDevice?
@@ -1181,6 +1398,8 @@ private final class AppRowView: NSTableCellView {
     let detailField = label("", size: 10, color: .secondaryLabelColor)
     let activityField = label("", size: 10, color: .systemRed)
     let originField = NSTextField(wrappingLabelWithString: "")
+    let adviceField = NSTextField(wrappingLabelWithString: "")
+    var adviceHeight: CGFloat = 0
     let memoryField = label("", size: 12, weight: .medium)
     let quitButton = AppQuitButton(title: "Quit", target: nil, action: nil)
     let quitSpinner = NSProgressIndicator()
@@ -1196,12 +1415,16 @@ private final class AppRowView: NSTableCellView {
         originField.maximumNumberOfLines = 0
         originField.lineBreakMode = .byWordWrapping
         originField.isHidden = true
+        adviceField.font = .systemFont(ofSize: 11)
+        adviceField.maximumNumberOfLines = 0
+        adviceField.lineBreakMode = .byWordWrapping
+        adviceField.isHidden = true
         quitSpinner.style = .spinning
         quitSpinner.controlSize = .small
         quitSpinner.isIndeterminate = true
         quitSpinner.isDisplayedWhenStopped = false
         quitSpinner.isHidden = true
-        [nameField, detailField, activityField, originField, memoryField, quitButton, quitSpinner].forEach(addSubview)
+        [nameField, detailField, activityField, originField, adviceField, memoryField, quitButton, quitSpinner].forEach(addSubview)
         needsLayout = true
     }
     required init?(coder: NSCoder) { fatalError("Programmatic UI") }
@@ -1240,12 +1463,15 @@ private final class AppRowView: NSTableCellView {
         let detailX = memoryRight - 74 - 8 - detailWidth
         nameField.frame = NSRect(x: 0, y: titleY, width: max(0, detailX - 8), height: 18)
         detailField.frame = NSRect(x: detailX, y: titleY + 2, width: detailWidth, height: 14)
-        activityField.frame = NSRect(x: 0, y: 4, width: max(0, memoryRight), height: 14)
+        let advice = adviceField.isHidden ? 0 : adviceHeight
+        let lift = advice > 0 ? advice + 2 : 0
+        adviceField.frame = NSRect(x: 0, y: 4, width: max(0, right - 4), height: advice)
+        activityField.frame = NSRect(x: 0, y: 4 + lift, width: max(0, memoryRight), height: 14)
         memoryField.frame = NSRect(x: memoryRight - 74, y: titleY, width: 74, height: 18)
         quitButton.frame = NSRect(x: right - buttonWidth - 4, y: titleY - 3, width: buttonWidth, height: 24)
         quitSpinner.frame = NSRect(x: right - 38, y: titleY + 1, width: 16, height: 16)
-        originField.frame = NSRect(x: 0, y: 4, width: max(0, right - 4),
-                                   height: max(0, bounds.height - Self.singleRowHeight - 4))
+        originField.frame = NSRect(x: 0, y: 4 + lift, width: max(0, right - 4),
+                                   height: max(0, bounds.height - Self.singleRowHeight - 4 - lift))
     }
 }
 

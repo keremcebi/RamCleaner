@@ -62,13 +62,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             // Construct the real AppKit view and collect data, then exit without leaving a process.
             DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
                 guard self.monitor.snapshot != nil, !self.monitor.processReadFailed else { exit(1) }
+                if let index = CommandLine.arguments.firstIndex(of: "--advisor-dump"),
+                   CommandLine.arguments.indices.contains(index + 1) {
+                    // Give activity sampling time to produce idle estimates before capturing.
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 45) {
+                        do { try self.monitor.writeAdvisorRequest(to: URL(fileURLWithPath: CommandLine.arguments[index + 1])) }
+                        catch { fputs("Could not write advisor request.\n", stderr); exit(1) }
+                        NSApp.terminate(nil)
+                    }
+                    return
+                }
                 guard (self.popover?.contentViewController as? PopoverController)?.validateNavigation() == true else {
                     fputs("Assistant paging/ranking navigation failed.\n", stderr)
                     exit(1)
                 }
                 if let controller = self.popover?.contentViewController as? PopoverController {
-                    for entry in self.monitor.manualGradleDaemons + self.monitor.manualEmulators + self.monitor.manualLocalhosts
-                        where self.monitor.canStopGradle(entry) || self.monitor.canStopEmulator(entry) || self.monitor.canStopLocalhost(entry) {
+                    for entry in self.monitor.manualGradleDaemons + self.monitor.manualEmulators + self.monitor.manualLocalhosts +
+                        self.monitor.manualDevelopmentTools
+                        where self.monitor.canStopGradle(entry) || self.monitor.canStopEmulator(entry) ||
+                            self.monitor.canStopLocalhost(entry) || self.monitor.canStopDevelopmentTool(entry) {
                         guard controller.exerciseDevelopmentStop(pid: entry.id, sendStop: false) != nil else {
                             fputs("Development Stop button visibility or click tracking failed.\n", stderr)
                             exit(1)
@@ -132,7 +144,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     if let index = CommandLine.arguments.firstIndex(of: "--preview-tab"),
                        CommandLine.arguments.indices.contains(index + 1),
                        !controller.selectTab(named: CommandLine.arguments[index + 1]) {
-                        fputs("Unknown preview tab. Use memory, chats, high-memory, or cleanup.\n", stderr)
+                        fputs("Unknown preview tab. Use memory, chats, or cleanup.\n", stderr)
                         exit(1)
                     }
                     let size = controller.preferredContentSize

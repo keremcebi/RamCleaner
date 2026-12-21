@@ -135,3 +135,56 @@ public struct DevelopmentIdleTracker: Sendable {
         return reset
     }
 }
+
+/// Large developer helpers that their host app starts again when it next needs them.
+/// Recognition alone never allows a stop: the helper must also be observed idle.
+public struct IdleDevelopmentTool: Equatable, Sendable {
+    public let name: String
+    public let explanation: String
+
+    /// Observed inactivity required before the manual Stop appears.
+    public static let minimumIdleSeconds: TimeInterval = 120
+
+    private static let known: [String: IdleDevelopmentTool] = [
+        "lldb-rpc-server": .init(name: "Xcode debugger",
+            explanation: "Xcode's debugger server. Stopping it ends any debug session it serves; Xcode starts a new one the next time you debug."),
+        "SourceKitService": .init(name: "Xcode code intelligence",
+            explanation: "Xcode's Swift code intelligence. Xcode restarts it on demand; completions pause briefly while it reloads."),
+        "sourcekit-lsp": .init(name: "Swift language server",
+            explanation: "The Swift language server used by your editor. The editor restarts it on demand."),
+        "clangd": .init(name: "C/C++ language server",
+            explanation: "The C/C++ language server used by your editor. The editor restarts it on demand."),
+        "XCBBuildService": .init(name: "Xcode build service",
+            explanation: "Xcode's build service. Xcode restarts it for the next build; that build may start slower."),
+    ]
+
+    public static func recognize(_ sample: ProcessSample) -> IdleDevelopmentTool? {
+        known[URL(fileURLWithPath: sample.path).lastPathComponent]
+    }
+}
+
+extension ProcessEntry {
+    public var developmentTool: IdleDevelopmentTool? { IdleDevelopmentTool.recognize(sample) }
+
+    /// A manual Stop for a recognized helper over 500 MB, only after it has stayed idle.
+    public func canManuallyStopDevelopmentTool(activity: ProcessActivity?) -> Bool {
+        guard developmentTool != nil, developmentActivity == nil, !taskBlocksCleanup, category != .webkit,
+              !canManuallyStopLocalhost, memoryBytes > ProcessInventory.highMemoryThresholdBytes,
+              sample.pid > 1, sample.startSeconds > 0, !sample.path.isEmpty,
+              !sample.path.hasPrefix("/System/"), !sample.path.hasPrefix("/usr/libexec/"),
+              sample.footprintBytes != nil, sample.cpuNanoseconds != nil,
+              sample.diskReadBytes != nil, sample.diskWrittenBytes != nil,
+              let activity, activity.reliable, activity.idleSeconds >= IdleDevelopmentTool.minimumIdleSeconds,
+              let cpu = activity.cpuPercent, cpu.isFinite, cpu >= 0, cpu < 1 else { return false }
+        return true
+    }
+}
+
+extension DevelopmentProcessBridge {
+    /// The native check refuses the signal if the helper used CPU, disk or memory since this sample.
+    public static func requestDevelopmentToolStop(_ entry: ProcessEntry, activity: ProcessActivity?,
+                                                  force: Bool = false) -> Int32 {
+        guard entry.canManuallyStopDevelopmentTool(activity: activity) else { return EBUSY }
+        return entry.sample.requestIdleStop(force: force)
+    }
+}

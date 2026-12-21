@@ -7,6 +7,7 @@ import Darwin
 @MainActor
 final class MemoryMonitor {
     let assistant = AssistantState()
+    let advisor = AdvisorState()
     let diagnosticMode = CommandLine.arguments.contains("--smoke-test") || CommandLine.arguments.contains("--memory-profile")
     let historyStore = HistoryStore()
     let historySessionID = UUID().uuidString
@@ -55,7 +56,7 @@ final class MemoryMonitor {
     private var developmentStopRequests: Set<ProcessIdentity> = []
 
     private struct PendingQuit {
-        enum Target { case process(ProcessEntry), app(AppUsage), emulator(ProcessEntry), gradle(ProcessEntry), localhost(ProcessEntry), simulator(SimulatorDevice) }
+        enum Target { case process(ProcessEntry), app(AppUsage), emulator(ProcessEntry), gradle(ProcessEntry), localhost(ProcessEntry), developmentTool(ProcessEntry), simulator(SimulatorDevice) }
         var attempt: QuitAttempt
         let target: Target
         var forceRequested = false
@@ -68,6 +69,7 @@ final class MemoryMonitor {
             case let .emulator(entry): return "Android emulator PID \(entry.id)"
             case let .gradle(entry): return "Gradle daemon PID \(entry.id)"
             case let .localhost(entry): return "Local server PID \(entry.id)"
+            case let .developmentTool(entry): return "\(entry.developmentTool?.name ?? entry.title) PID \(entry.id)"
             case let .simulator(device): return "\(device.name) simulator"
             }
         }
@@ -101,6 +103,7 @@ final class MemoryMonitor {
         isVisible = visible
         scheduleTimer()
         if visible {
+            advisor.openPending = true
             refresh()
         } else {
             // Keep the latest process snapshot available; only the panel is released.
@@ -189,6 +192,7 @@ final class MemoryMonitor {
             }
             recordHistorySample(memory: result.0, samples: result.4, uptime: sampleUptime)
             runAssistant()
+            runAdvisorIfNeeded()
             onUpdate?()
             if pendingProcessRefresh {
                 let queuedByUser = pendingUserRefresh
@@ -317,6 +321,32 @@ final class MemoryMonitor {
         }
         beginQuit(sample: current.sample, target: .localhost(current)) {
             current.requestLocalhostStop()
+        }
+    }
+
+    /// Recognized developer helpers over 500 MB that have stayed idle; see IdleDevelopmentTool.
+    var manualDevelopmentTools: [ProcessEntry] {
+        highMemoryProcesses.filter(canStopDevelopmentTool)
+    }
+
+    func canStopDevelopmentTool(_ entry: ProcessEntry) -> Bool {
+        entry.id != ProcessInfo.processInfo.processIdentifier && entry.id != frontmostPID &&
+            entry.id != NSWorkspace.shared.frontmostApplication?.processIdentifier &&
+            !assistant.protectedPIDs.contains(entry.id) &&
+            entry.canManuallyStopDevelopmentTool(activity: assistant.activity[entry.id]) &&
+            highMemoryProcesses.contains { ProcessIdentity($0.sample) == ProcessIdentity(entry.sample) }
+    }
+
+    func stopDevelopmentTool(_ entry: ProcessEntry) {
+        guard canStopDevelopmentTool(entry), let current = highMemoryProcesses.first(where: {
+            ProcessIdentity($0.sample) == ProcessIdentity(entry.sample)
+        }) else {
+            actionMessage = "Stop canceled: this helper is no longer idle or available."
+            refresh(); return
+        }
+        let activity = assistant.activity[current.id]
+        beginQuit(sample: current.sample, target: .developmentTool(current)) {
+            DevelopmentProcessBridge.requestDevelopmentToolStop(current, activity: activity)
         }
     }
 
@@ -454,6 +484,9 @@ final class MemoryMonitor {
                 default: actionMessage = "Simulator shutdown failed: Xcode could not shut down the selected device."
                 }
             }
+            if case .developmentTool = target, result == EBUSY {
+                actionMessage = "Stop canceled: this helper became active again."
+            }
             if case .localhost = target, result == EBUSY {
                 actionMessage = "Server stop canceled: this process no longer owns the listed listening ports."
             }
@@ -464,7 +497,7 @@ final class MemoryMonitor {
         switch target {
         case .emulator, .gradle, .simulator:
             actionMessage = "Waiting for \(pending.name) to stop."
-        case .process, .app, .localhost:
+        case .process, .app, .localhost, .developmentTool:
             actionMessage = "Waiting for \(pending.name) to quit. Force quit after 20 seconds."
         }
         if quitTimer == nil {
@@ -510,6 +543,13 @@ final class MemoryMonitor {
                         continue
                     }
                     protection = nil
+                case .developmentTool:
+                    guard let current = highMemoryProcesses.first(where: { ProcessIdentity($0.sample) == identity }),
+                          canStopDevelopmentTool(current) else {
+                        finishQuit(identity, message: "Force quit canceled for \(pending.name): it is active again or no longer available.", outcome: .canceled)
+                        continue
+                    }
+                    protection = nil
                 case .emulator, .gradle, .simulator:
                     finishQuit(identity, message: "\(pending.name) has not stopped after 20 seconds. Try Activity Monitor.", outcome: .unconfirmed)
                     continue
@@ -530,6 +570,13 @@ final class MemoryMonitor {
                     result = DevelopmentProcessBridge.requestIdleStop(current, force: true)
                 case .app: result = signalSample.requestStop(force: true)
                 case let .localhost(entry): result = entry.requestLocalhostStop(force: true)
+                case .developmentTool:
+                    guard let current = highMemoryProcesses.first(where: { ProcessIdentity($0.sample) == identity }) else {
+                        finishQuit(identity, message: "Force quit canceled: \(pending.name) changed.", outcome: .canceled)
+                        continue
+                    }
+                    result = DevelopmentProcessBridge.requestDevelopmentToolStop(
+                        current, activity: assistant.activity[current.id], force: true)
                 case .emulator, .gradle, .simulator: continue
                 }
                 recordHistoryEvent(HistoryEvent(kind: result == 0 ? .manualForceRequested : .actionRejected,
