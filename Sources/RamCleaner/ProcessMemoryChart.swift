@@ -289,13 +289,49 @@ final class ProcessMemoryChart: NSView {
 
     @objc private func showLegendGroup(_ sender: NSButton) {
         guard latestSegments.indices.contains(sender.tag), let frame = bars.last else { return }
-        showDetails(latestSegments[sender.tag], sampleTime: frame.sampleTime, anchor: sender.frame)
+        let segment = latestSegments[sender.tag]
+        // Clicking the open group's name again closes its breakdown.
+        if let open = detailPopover, open.isShown,
+           (open.contentViewController as? MemoryGroupDetailController)?.segmentKey == segmentKey(segment) {
+            closeDetails()
+            return
+        }
+        showDetails(segment, sampleTime: frame.sampleTime, anchor: sender.frame)
+    }
+
+    private func segmentKey(_ segment: ProcessMemorySegment) -> String { shortName(for: segment) }
+
+    /// Closes the process breakdown, if one is open.
+    func closeDetails() {
+        detailPopover?.close()
+        detailPopover = nil
+    }
+
+    private var popoverCloseObserver: NSObjectProtocol?
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil { closeDetails() }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard popoverCloseObserver == nil else { return }
+        // When the main panel closes, its breakdown closes with it.
+        popoverCloseObserver = NotificationCenter.default.addObserver(
+            forName: NSPopover.willCloseNotification, object: nil, queue: .main) { [weak self] note in
+            MainActor.assumeIsolated {
+                guard let self, let closing = note.object as? NSPopover, closing !== self.detailPopover,
+                      closing.contentViewController?.view.window === self.window else { return }
+                self.closeDetails()
+            }
+        }
     }
 
     private func showDetails(_ segment: ProcessMemorySegment, sampleTime: TimeInterval, anchor: NSRect) {
         detailPopover?.close()
         let popover = NSPopover()
-        popover.behavior = .semitransient
+        popover.behavior = .transient
         let detail = MemoryGroupDetailController(segment: segment, names: history.names,
             title: shortName(for: segment), age: Int(max(0, now - sampleTime)))
         detail.quitOptions = { [weak self] in self?.quitOptions?(Set(segment.members.map(\.identity))) ?? [] }
@@ -303,6 +339,8 @@ final class ProcessMemoryChart: NSView {
         detail.quitStatus = { [weak self] in self?.quitStatus?() }
         detail.xcodeHelpers = { [weak self] in self?.xcodeHelpers?(Set(segment.members.map(\.identity))) ?? [] }
         detail.stopXcodeHelpers = { [weak self] in self?.stopXcodeHelpers?($0) }
+        detail.segmentKey = segmentKey(segment)
+        detail.close = { [weak self] in self?.closeDetails() }
         popover.contentViewController = detail
         detailPopover = popover
         if window != nil { popover.show(relativeTo: anchor, of: self, preferredEdge: .maxX) }
@@ -330,6 +368,10 @@ final class ProcessMemoryChart: NSView {
         chart.showDetails(segment, sampleTime: frame.sampleTime, anchor: NSRect(origin: point, size: .zero))
         guard let earlier = chart.detailPopover?.contentViewController as? MemoryGroupDetailController,
               earlier.validatesRows(expected: [10, 11]) else { return false }
+        // The breakdown's close button dismisses it.
+        guard !earlier.closeButton.isHidden, earlier.view.bounds.contains(earlier.closeButton.frame) else { return false }
+        earlier.closeButton.performClick(nil)
+        guard chart.detailPopover == nil else { return false }
         let app = { (pid: Int32, name: String) -> AppUsage in
             let sample = ProcessSample(pid: pid, parentPID: 1, residentBytes: 1_048_576, name: name,
                                        path: "/Applications/\(name).app/Contents/MacOS/\(name)", startSeconds: 100)
@@ -477,6 +519,10 @@ private final class MemoryGroupDetailController: NSViewController, NSTableViewDa
     var confirmForceQuit: (String) -> Bool = confirmForceQuitAlert
     var xcodeHelpers: (() -> [ProcessSample])?
     var stopXcodeHelpers: (([ProcessSample]) -> Void)?
+    var segmentKey = ""
+    var close: (() -> Void)?
+    fileprivate let closeButton = NSButton(image: NSImage(systemSymbolName: "xmark.circle.fill",
+                                                          accessibilityDescription: "Close")!, target: nil, action: nil)
     private var options: [AppQuitOption] = []
     private var helpers: [ProcessSample] = []
     fileprivate let quitButton = NSButton(title: "", target: nil, action: nil)
@@ -505,8 +551,17 @@ private final class MemoryGroupDetailController: NSViewController, NSTableViewDa
         title.stringValue = groupTitle
         title.font = .systemFont(ofSize: 14, weight: .semibold)
         title.lineBreakMode = .byTruncatingTail
-        title.frame = NSRect(x: 14, y: height - 32, width: 422, height: 20)
+        title.frame = NSRect(x: 14, y: height - 32, width: 400, height: 20)
         view.addSubview(title)
+        closeButton.isBordered = false
+        closeButton.imageScaling = .scaleProportionallyUpOrDown
+        closeButton.contentTintColor = .secondaryLabelColor
+        closeButton.target = self
+        closeButton.action = #selector(closeDetails)
+        closeButton.toolTip = "Close (Esc)"
+        closeButton.keyEquivalent = "\u{1b}"
+        closeButton.frame = NSRect(x: 450 - 14 - 16, y: height - 30, width: 16, height: 16)
+        view.addSubview(closeButton)
         for control in [quitButton, quitMenu] as [NSControl] {
             control.controlSize = .small
             control.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
@@ -557,7 +612,7 @@ private final class MemoryGroupDetailController: NSViewController, NSTableViewDa
         quitMenu.isHidden = actionCount < 2
         let control: NSControl
         if actionCount == 0 {
-            titleField.frame.size.width = 422
+            titleField.frame.size.width = closeButton.frame.minX - 8 - titleField.frame.minX
             return
         } else if let only = options.first, actionCount == 1 {
             quitButton.title = (only.force ? "Force Quit " : "Quit ") + only.usage.app.name
@@ -593,11 +648,15 @@ private final class MemoryGroupDetailController: NSViewController, NSTableViewDa
         }
         control.sizeToFit()
         let width = min(200, control.frame.width + 4)
-        control.frame = NSRect(x: view.bounds.width - 14 - width, y: view.bounds.height - 34, width: width, height: 24)
+        control.frame = NSRect(x: closeButton.frame.minX - 8 - width, y: view.bounds.height - 34, width: width, height: 24)
         titleField.frame.size.width = control.frame.minX - 8 - titleField.frame.minX
     }
 
     private static let helperTag = -2
+
+    @objc private func closeDetails() { close?() }
+
+    override func cancelOperation(_ sender: Any?) { close?() }
 
     private var helperTitle: String {
         let ids = Set(helpers.map(ProcessMemoryIdentity.init))
