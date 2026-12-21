@@ -56,7 +56,7 @@ final class MemoryMonitor {
     private var developmentStopRequests: Set<ProcessIdentity> = []
 
     private struct PendingQuit {
-        enum Target { case process(ProcessEntry), app(AppUsage), emulator(ProcessEntry), gradle(ProcessEntry), localhost(ProcessEntry), developmentTool(ProcessEntry), simulator(SimulatorDevice) }
+        enum Target { case process(ProcessEntry), app(AppUsage), forcedApp(AppUsage), xcodeHelper(ProcessSample), emulator(ProcessEntry), gradle(ProcessEntry), localhost(ProcessEntry), developmentTool(ProcessEntry), simulator(SimulatorDevice) }
         var attempt: QuitAttempt
         let target: Target
         var forceRequested = false
@@ -65,7 +65,8 @@ final class MemoryMonitor {
         var name: String {
             switch target {
             case let .process(entry): return "\(entry.category.rawValue) PID \(entry.id)"
-            case let .app(usage): return usage.app.name
+            case let .app(usage), let .forcedApp(usage): return usage.app.name
+            case let .xcodeHelper(sample): return "\(URL(fileURLWithPath: sample.path).lastPathComponent) PID \(sample.pid)"
             case let .emulator(entry): return "Android emulator PID \(entry.id)"
             case let .gradle(entry): return "Gradle daemon PID \(entry.id)"
             case let .localhost(entry): return "Local server PID \(entry.id)"
@@ -228,6 +229,91 @@ final class MemoryMonitor {
         return nil
     }
 
+    /// Running regular apps whose main process is one of these processes, largest first.
+    func runningApps(among identities: Set<ProcessMemoryIdentity>) -> [AppUsage] {
+        apps.filter { usage in
+            usage.id != ProcessInfo.processInfo.processIdentifier && usage.app.bundleIdentifier != "com.apple.finder" &&
+                usage.mainProcess.map { identities.contains(ProcessMemoryIdentity($0)) } == true
+        }
+    }
+
+    /// Why a user-requested app quit is not offered right now, or nil when it is.
+    func quitBlockReason(for usage: AppUsage) -> String? {
+        if let sample = usage.mainProcess, isQuitting(sample) { return "\(usage.app.name) is already quitting." }
+        // The user asked to quit it already; a stuck app is often the one in front.
+        if canForceQuit(usage) { return nil }
+        switch protectionReason(for: usage) {
+        case nil: break
+        case "In use": return "\(usage.app.name) is the app you were using. Switch to another app first."
+        case let reason?: return "\(usage.app.name) is protected (\(reason))."
+        }
+        return nil
+    }
+
+    /// Xcode background helpers that keep running after Xcode quits and start again when needed.
+    static let xcodeHelperNames: Set<String> = ["Xcode Service", "SWBBuildService", "XCBBuildService",
+                                                "SourceKitService", "com.apple.dt.SKAgent"]
+
+    /// Leftover Xcode helpers among these processes, offered only while Xcode and xcodebuild are not running.
+    /// SourceKitService is left alone while sourcekit-lsp (for example VS Code's Swift support) may be using it.
+    func leftoverXcodeHelpers(among identities: Set<ProcessMemoryIdentity>) -> [ProcessSample] {
+        xcodeHelpers(among: identities, includingPending: false)
+    }
+
+    private func xcodeHelpers(among identities: Set<ProcessMemoryIdentity>, includingPending: Bool) -> [ProcessSample] {
+        guard !processReadFailed, let sampled = lastProcessSampleUptime,
+              ProcessInfo.processInfo.systemUptime - sampled <= 30 else { return [] }
+        // Every readable process you own; `processes` holds only categorized developer processes.
+        let samples = memoryProcessReading?.userSamples ?? []
+        let executables = Set(samples.map { URL(fileURLWithPath: $0.path).lastPathComponent })
+        // Look for Xcode's own process: Launch Services can keep listing an Xcode that has exited.
+        guard !executables.contains("xcodebuild"), !executables.contains("Xcode") else { return [] }
+        let sourceKitInUse = executables.contains("sourcekit-lsp")
+        return samples.filter { sample in
+            let name = URL(fileURLWithPath: sample.path).lastPathComponent
+            return identities.contains(ProcessMemoryIdentity(sample)) && Self.xcodeHelperNames.contains(name) &&
+                sample.path.range(of: #"/Xcode[^/]*\.app/Contents/"#, options: .regularExpression) != nil &&
+                !(sourceKitInUse && name == "SourceKitService") && (includingPending || !isQuitting(sample))
+        }
+    }
+
+    /// Stops leftover Xcode helpers; each is checked again first and force quit after 20 seconds only if Xcode is still closed.
+    func stopXcodeHelpers(_ samples: [ProcessSample]) {
+        let current = leftoverXcodeHelpers(among: Set(samples.map(ProcessMemoryIdentity.init)))
+        guard !current.isEmpty else {
+            actionMessage = "Xcode helpers not stopped: Xcode is open, a build is running, or they already exited."
+            refresh(); return
+        }
+        for sample in current {
+            beginQuit(sample: sample, target: .xcodeHelper(sample)) { sample.requestStop() }
+        }
+        if current.count > 1 { actionMessage = "Waiting for \(current.count) Xcode helpers to stop." }
+    }
+
+    /// Apps that did not quit within 20 seconds of a user-requested Quit, by main-process identity.
+    private var forceQuitOffers: Set<ProcessIdentity> = []
+
+    func canForceQuit(_ usage: AppUsage) -> Bool {
+        guard let sample = usage.mainProcess else { return false }
+        return forceQuitOffers.contains(ProcessIdentity(sample)) && !isQuitting(sample)
+    }
+
+    /// Force quit, offered only after a normal Quit timed out and confirmed by the user. Unsaved changes are lost.
+    func forceQuit(_ usage: AppUsage) {
+        guard let sample = usage.mainProcess, canForceQuit(usage),
+              let app = NSRunningApplication(processIdentifier: usage.id), !app.isTerminated,
+              app.bundleURL?.resolvingSymlinksInPath().path == usage.app.bundlePath,
+              app.bundleIdentifier == usage.app.bundleIdentifier,
+              usage.id != ProcessInfo.processInfo.processIdentifier,
+              app.bundleIdentifier != "com.apple.finder" else {
+            actionMessage = "This app has already exited or changed. Refreshing the list."
+            refresh(); return
+        }
+        forceQuitOffers.remove(ProcessIdentity(sample))
+        // Signals only this exact process (PID, start time and path are checked).
+        beginQuit(sample: sample, target: .forcedApp(usage)) { sample.requestStop(force: true) }
+    }
+
     func protectionReason(for entry: ProcessEntry) -> String? {
         if entry.id == ProcessInfo.processInfo.processIdentifier { return "This app" }
         if entry.id == frontmostPID { return "In use" }
@@ -253,51 +339,6 @@ final class MemoryMonitor {
         guard !processReadFailed, let sampled = lastProcessSampleUptime,
               ProcessInfo.processInfo.systemUptime - sampled <= 30 else { return [] }
         return AgentHostSummary.group(entries: processes)
-    }
-
-    var manualSimulators: [SimulatorDevice] {
-        guard !processReadFailed, let sampled = lastProcessSampleUptime,
-              ProcessInfo.processInfo.systemUptime - sampled <= 30 else { return [] }
-        return simulatorDevices
-    }
-
-    func simulator(for entry: ProcessEntry) -> SimulatorDevice? {
-        manualSimulators.first { ProcessIdentity($0.root) == ProcessIdentity(entry.sample) }
-    }
-
-    func shutdownSimulator(_ device: SimulatorDevice) {
-        guard manualSimulators.contains(where: {
-            $0.id == device.id && $0.deviceSetPath == device.deviceSetPath &&
-                ProcessIdentity($0.root) == ProcessIdentity(device.root)
-        }) else {
-            actionMessage = "Simulator shutdown canceled: the device has stopped or changed."
-            refresh(); return
-        }
-        let identity = ProcessIdentity(device.root)
-        guard !isQuitting(device.root) else { return }
-        developmentStopRequests.insert(identity)
-        actionMessage = "Shutting down \(device.name) (\(device.runtime))…"
-        Task {
-            let result = await Task.detached(priority: .userInitiated) {
-                device.requestShutdown()
-            }.value
-            developmentStopRequests.remove(identity)
-            completeQuitRequest(sample: device.root, target: .simulator(device),
-                                actionID: UUID().uuidString, result: result)
-            onUpdate?()
-        }
-    }
-
-    var manualEmulators: [ProcessEntry] {
-        guard !processReadFailed, let sampled = lastProcessSampleUptime,
-              ProcessInfo.processInfo.systemUptime - sampled <= 30 else { return [] }
-        return processes.filter(\.canManuallyStopEmulator)
-    }
-
-    var manualGradleDaemons: [ProcessEntry] {
-        guard !processReadFailed, let sampled = lastProcessSampleUptime,
-              ProcessInfo.processInfo.systemUptime - sampled <= 30 else { return [] }
-        return processes.filter(\.canManuallyStopGradle)
     }
 
     /// Chats idle this long are stopped without asking, whether or not the panel is open.
@@ -351,6 +392,51 @@ final class MemoryMonitor {
                 autoStoppingChats.subtract(failed)
             }
         }
+    }
+
+    var manualSimulators: [SimulatorDevice] {
+        guard !processReadFailed, let sampled = lastProcessSampleUptime,
+              ProcessInfo.processInfo.systemUptime - sampled <= 30 else { return [] }
+        return simulatorDevices
+    }
+
+    func simulator(for entry: ProcessEntry) -> SimulatorDevice? {
+        manualSimulators.first { ProcessIdentity($0.root) == ProcessIdentity(entry.sample) }
+    }
+
+    func shutdownSimulator(_ device: SimulatorDevice) {
+        guard manualSimulators.contains(where: {
+            $0.id == device.id && $0.deviceSetPath == device.deviceSetPath &&
+                ProcessIdentity($0.root) == ProcessIdentity(device.root)
+        }) else {
+            actionMessage = "Simulator shutdown canceled: the device has stopped or changed."
+            refresh(); return
+        }
+        let identity = ProcessIdentity(device.root)
+        guard !isQuitting(device.root) else { return }
+        developmentStopRequests.insert(identity)
+        actionMessage = "Shutting down \(device.name) (\(device.runtime))…"
+        Task {
+            let result = await Task.detached(priority: .userInitiated) {
+                device.requestShutdown()
+            }.value
+            developmentStopRequests.remove(identity)
+            completeQuitRequest(sample: device.root, target: .simulator(device),
+                                actionID: UUID().uuidString, result: result)
+            onUpdate?()
+        }
+    }
+
+    var manualEmulators: [ProcessEntry] {
+        guard !processReadFailed, let sampled = lastProcessSampleUptime,
+              ProcessInfo.processInfo.systemUptime - sampled <= 30 else { return [] }
+        return processes.filter(\.canManuallyStopEmulator)
+    }
+
+    var manualGradleDaemons: [ProcessEntry] {
+        guard !processReadFailed, let sampled = lastProcessSampleUptime,
+              ProcessInfo.processInfo.systemUptime - sampled <= 30 else { return [] }
+        return processes.filter(\.canManuallyStopGradle)
     }
 
     var manualLocalhosts: [ProcessEntry] {
@@ -490,9 +576,8 @@ final class MemoryMonitor {
             refresh(); return
         }
         beginQuit(sample: sample, target: .app(usage)) {
-            // An app can refuse normal termination; still allow the requested twenty-second grace period.
-            _ = app.terminate()
-            return 0
+            // A normal Quit, like Command-Q: the app may ask to save first. It is never force quit.
+            app.terminate() ? 0 : EPERM
         }
     }
 
@@ -546,12 +631,17 @@ final class MemoryMonitor {
             }
             refresh(); return
         }
-        let pending = PendingQuit(attempt: QuitAttempt(sample: sample, now: now), target: target, actionID: actionID)
+        var pending = PendingQuit(attempt: QuitAttempt(sample: sample, now: now), target: target, actionID: actionID)
+        if case .forcedApp = target { pending.forceRequested = true }
         pendingQuits[identity] = pending
         switch target {
         case .emulator, .gradle, .simulator:
             actionMessage = "Waiting for \(pending.name) to stop."
-        case .process, .app, .localhost, .developmentTool:
+        case .app:
+            actionMessage = "Waiting for \(pending.name) to quit."
+        case .forcedApp:
+            actionMessage = "Force quit requested for \(pending.name). Waiting for exit…"
+        case .process, .localhost, .developmentTool, .xcodeHelper:
             actionMessage = "Waiting for \(pending.name) to quit. Force quit after 20 seconds."
         }
         if quitTimer == nil {
@@ -590,7 +680,20 @@ final class MemoryMonitor {
                     }
                     signalSample = current.sample
                     protection = protectionReason(for: current)
-                case let .app(usage): protection = protectionReason(for: usage)
+                case let .app(usage):
+                    // The app may be waiting on a save prompt; killing it would lose that work.
+                    forceQuitOffers.insert(identity)
+                    finishQuit(identity, message: "\(usage.app.name) is still open after 20 seconds. It may be asking to save changes. Switch to it, or use Force Quit in its chart group.", outcome: .unconfirmed)
+                    continue
+                case .forcedApp:
+                    finishQuit(identity, message: "\(pending.name) is still running after force quit. Try Activity Monitor.", outcome: .unconfirmed)
+                    continue
+                case let .xcodeHelper(sample):
+                    guard !xcodeHelpers(among: [ProcessMemoryIdentity(sample)], includingPending: true).isEmpty else {
+                        finishQuit(identity, message: "Force quit canceled for \(pending.name): Xcode or a build started.", outcome: .canceled)
+                        continue
+                    }
+                    protection = nil
                 case let .localhost(entry):
                     guard canStopLocalhost(entry) else {
                         finishQuit(identity, message: "Force quit canceled for \(pending.name): server is no longer available or is in use.", outcome: .canceled)
@@ -622,7 +725,8 @@ final class MemoryMonitor {
                         continue
                     }
                     result = DevelopmentProcessBridge.requestIdleStop(current, force: true)
-                case .app: result = signalSample.requestStop(force: true)
+                case .app, .forcedApp: continue
+                case let .xcodeHelper(sample): result = sample.requestStop(force: true)
                 case let .localhost(entry): result = entry.requestLocalhostStop(force: true)
                 case .developmentTool:
                     guard let current = highMemoryProcesses.first(where: { ProcessIdentity($0.sample) == identity }) else {

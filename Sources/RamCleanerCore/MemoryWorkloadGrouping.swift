@@ -34,6 +34,8 @@ public enum MemoryWorkloadGrouping {
         var appRoots = Dictionary(identities.map { ($0.pid, $0) }, uniquingKeysWith: { first, _ in first })
         let appPaths = identities.filter { !$0.bundlePath.isEmpty }.sorted { $0.bundlePath.count > $1.bundlePath.count }
         for sample in samples where appRoots[sample.pid] == nil {
+            // Xcode's Python or sourcekit-lsp started by VS Code belongs to VS Code, not to Xcode.
+            if isLaunchedDeveloperTool(sample, byPID: byPID) { continue }
             appRoots[sample.pid] = appPaths.first { sample.path.hasPrefix($0.bundlePath + "/") }
         }
         let rootPIDs = Set(appRoots.keys)
@@ -41,7 +43,8 @@ public enum MemoryWorkloadGrouping {
         var result: [Int32: ProcessMemorySegment.Kind] = [:]
         for sample in samples {
             let ancestors = chain(sample, byPID: byPID, appRoots: rootPIDs)
-            let owner = ancestors.last.flatMap { appRoots[$0.pid] } ?? owners[sample.pid] ??
+            let launchedTool = isLaunchedDeveloperTool(sample, byPID: byPID)
+            let owner = ancestors.last.flatMap { appRoots[$0.pid] } ?? (launchedTool ? nil : owners[sample.pid]) ??
                 sample.resourceCoalitionID.flatMap { coalitions[$0] }
             let kind: ProcessMemorySegment.Kind
             if ancestors.contains(where: isSimulator) || owner?.name == "Simulator" {
@@ -108,6 +111,13 @@ public enum MemoryWorkloadGrouping {
         ["codex", "claude", "codex-code-mode-host"].contains(executable(sample)) ||
             sample.path.lowercased().contains("/codex.app/contents/") ||
             sample.path.lowercased().contains("/claude.app/contents/")
+    }
+
+    /// A command-line tool inside an app's developer folder, started by a process outside that app.
+    private static func isLaunchedDeveloperTool(_ sample: ProcessSample, byPID: [Int32: ProcessSample]) -> Bool {
+        guard let bundle = bundlePath(sample.path), sample.path.hasPrefix(bundle + "/Contents/Developer/"),
+              sample.parentPID > 1, let parent = byPID[sample.parentPID] else { return false }
+        return !parent.path.hasPrefix(bundle + "/")
     }
 
     private static func isSimulator(_ sample: ProcessSample) -> Bool {

@@ -173,6 +173,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                             to: URL(fileURLWithPath: CommandLine.arguments[index + 1]))
                     } catch { fputs("Could not render inspection: \(error.localizedDescription)\n", stderr); exit(1) }
                 }
+                let groups = self.monitor.processMemoryHistory.bars(now: ProcessInfo.processInfo.systemUptime).last?.segments ?? []
+                let quittable = groups.compactMap { segment -> String? in
+                    let apps = self.monitor.runningApps(among: Set(segment.members.map(\.identity)))
+                    let helpers = self.monitor.leftoverXcodeHelpers(among: Set(segment.members.map(\.identity)))
+                    guard !apps.isEmpty || !helpers.isEmpty else { return nil }
+                    return segment.kind.title + " → " + (apps.map {
+                        $0.app.name + (self.monitor.quitBlockReason(for: $0) == nil ? "" : " (blocked)")
+                    } + helpers.map { "helper " + URL(fileURLWithPath: $0.path).lastPathComponent }).joined(separator: ", ")
+                }
+                print("Chart groups with Quit: " + (quittable.isEmpty ? "none" : quittable.joined(separator: "; ")))
                 print("UI smoke test passed; \(self.monitor.apps.count) app groups and \(self.monitor.processes.count) individual processes sampled.")
                 NSApp.terminate(nil)
             }

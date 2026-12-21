@@ -76,6 +76,24 @@ final class MemoryWorkloadGroupingTests: XCTestCase {
         for pid: Int32 in 21...23 { XCTAssertEqual(kinds[pid], .developmentTools) }
     }
 
+    func testXcodeDeveloperToolsStartedByAnotherAppBelongToThatApp() {
+        let xcode = "/Applications/Xcode.app"
+        let vscode = AppIdentity(pid: 30, name: "Code", bundlePath: "/Applications/Visual Studio Code.app", bundleIdentifier: "com.microsoft.VSCode")
+        let samples = [sample(10, path: xcode + "/Contents/Developer/Library/Xcode/Agents/Xcode Service.app/Contents/MacOS/Xcode Service"),
+                       sample(11, parent: 10, path: xcode + "/Contents/SharedFrameworks/SwiftBuild.framework/Versions/A/PlugIns/SWBBuildService.bundle/Contents/MacOS/SWBBuildService"),
+                       sample(12, path: xcode + "/Contents/SharedFrameworks/SourceKit.framework/Versions/A/XPCServices/com.apple.dt.SKAgent.xpc/Contents/MacOS/com.apple.dt.SKAgent"),
+                       sample(30, path: vscode.bundlePath + "/Contents/MacOS/Code"),
+                       sample(31, parent: 30, path: vscode.bundlePath + "/Contents/Frameworks/Code Helper (Plugin).app/Contents/MacOS/Code Helper (Plugin)"),
+                       sample(32, parent: 31, path: xcode + "/Contents/Developer/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python"),
+                       sample(33, parent: 31, path: xcode + "/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/sourcekit-lsp")]
+        let kinds = MemoryWorkloadGrouping.kinds(samples: samples, apps: [vscode])
+        XCTAssertEqual(kinds[10], .app(id: xcode, name: "Xcode"))
+        XCTAssertEqual(kinds[11], kinds[10])
+        XCTAssertEqual(kinds[12], kinds[10])
+        XCTAssertEqual(kinds[32], .vscode)
+        XCTAssertEqual(kinds[33], .vscode)
+    }
+
     func testDisplayLimitKeepsMemoryAndEveryMemberAndDoesNotShuffleOnCrossingThreshold() {
         var history = ProcessMemoryHistory()
         let samples = (10...21).map { sample(Int32($0), path: "/tools/worker\($0)", bytes: UInt64($0) * 20 * mb) }

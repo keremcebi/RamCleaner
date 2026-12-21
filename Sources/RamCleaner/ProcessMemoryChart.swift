@@ -1,6 +1,13 @@
 import AppKit
 import RamCleanerCore
 
+/// A running app in a chart group; force is offered only after its normal Quit timed out.
+struct AppQuitOption {
+    let usage: AppUsage
+    let blockedReason: String?
+    var force = false
+}
+
 @MainActor
 final class ProcessMemoryChart: NSView {
     static let preferredHeight: CGFloat = 264
@@ -11,6 +18,14 @@ final class ProcessMemoryChart: NSView {
     private var legendButtons: [NSButton] = []
     private var detailPopover: NSPopover?
     private var coverageText = ""
+    /// Supplied by the owner: running apps in a group, each with the reason it cannot be quit now (or nil).
+    var quitOptions: ((Set<ProcessMemoryIdentity>) -> [AppQuitOption])?
+    /// The app and whether to force quit it (already confirmed by the user).
+    var quitApp: ((AppUsage, Bool) -> Void)?
+    var quitStatus: (() -> String?)?
+    /// Leftover Xcode helpers in a group, and the action that stops them.
+    var xcodeHelpers: ((Set<ProcessMemoryIdentity>) -> [ProcessSample])?
+    var stopXcodeHelpers: (([ProcessSample]) -> Void)?
     private var plot: NSRect {
         NSRect(x: 42, y: 28, width: max(1, bounds.width - 42), height: max(1, bounds.height - 134))
     }
@@ -46,6 +61,7 @@ final class ProcessMemoryChart: NSView {
             button.toolTip = summary(for: segment, sampleTime: bars.last?.sampleTime ?? now)
             button.setAccessibilityLabel("\(name(for: segment)), \(MemoryFormatting.bytes(segment.bytes)). Show processes.")
         }
+        (detailPopover?.contentViewController as? MemoryGroupDetailController)?.refreshQuitStatus()
         needsLayout = true
         needsDisplay = true
         setAccessibilityElement(false)
@@ -201,8 +217,14 @@ final class ProcessMemoryChart: NSView {
         detailPopover?.close()
         let popover = NSPopover()
         popover.behavior = .semitransient
-        popover.contentViewController = MemoryGroupDetailController(segment: segment, names: history.names,
+        let detail = MemoryGroupDetailController(segment: segment, names: history.names,
             title: shortName(for: segment), age: Int(max(0, now - sampleTime)))
+        detail.quitOptions = { [weak self] in self?.quitOptions?(Set(segment.members.map(\.identity))) ?? [] }
+        detail.quitApp = { [weak self] in self?.quitApp?($0, $1) }
+        detail.quitStatus = { [weak self] in self?.quitStatus?() }
+        detail.xcodeHelpers = { [weak self] in self?.xcodeHelpers?(Set(segment.members.map(\.identity))) ?? [] }
+        detail.stopXcodeHelpers = { [weak self] in self?.stopXcodeHelpers?($0) }
+        popover.contentViewController = detail
         detailPopover = popover
         if window != nil { popover.show(relativeTo: anchor, of: self, preferredEdge: .maxX) }
     }
@@ -229,6 +251,63 @@ final class ProcessMemoryChart: NSView {
         chart.showDetails(segment, sampleTime: frame.sampleTime, anchor: NSRect(origin: point, size: .zero))
         guard let earlier = chart.detailPopover?.contentViewController as? MemoryGroupDetailController,
               earlier.validatesRows(expected: [10, 11]) else { return false }
+        // Quit controls: one app gets a button, several get a menu, a blocked app is disabled. Nothing is quit.
+        let app = { (pid: Int32, name: String) -> AppUsage in
+            let sample = ProcessSample(pid: pid, parentPID: 1, residentBytes: 1_048_576, name: name,
+                                       path: "/Applications/\(name).app/Contents/MacOS/\(name)", startSeconds: 100)
+            return AppGrouping.group(apps: [AppIdentity(pid: pid, name: name, bundlePath: "/Applications/\(name).app",
+                                                        bundleIdentifier: nil)], processes: [sample])[0]
+        }
+        var quitRequests: [Int32] = []
+        var forced: [Int32] = []
+        chart.quitApp = { quitRequests.append($0.id); if $1 { forced.append($0.id) } }
+        chart.quitStatus = { "Waiting" }
+        chart.quitOptions = { $0.contains(ProcessMemoryIdentity(first)) ? [AppQuitOption(usage: app(10, "Codex"), blockedReason: nil)] : [] }
+        button.performClick(nil)
+        guard let single = chart.detailPopover?.contentViewController as? MemoryGroupDetailController,
+              single.validatesQuitControl(title: "Quit Codex", items: nil, enabled: true) else { return false }
+        single.quitButton.performClick(nil)
+        guard quitRequests == [10], forced.isEmpty, single.footnote.stringValue == "Waiting" else { return false }
+        // After a timed-out Quit: Force Quit, sent only when the confirmation is accepted.
+        chart.quitOptions = { _ in [AppQuitOption(usage: app(10, "Codex"), blockedReason: nil, force: true)] }
+        single.refreshQuitStatus()
+        guard single.validatesQuitControl(title: "Force Quit Codex", items: nil, enabled: true) else { return false }
+        var confirmations = 0
+        single.confirmForceQuit = { _ in confirmations += 1; return false }
+        single.quitButton.performClick(nil)
+        guard confirmations == 1, forced.isEmpty else { return false }
+        single.confirmForceQuit = { _ in true }
+        single.quitButton.performClick(nil)
+        guard forced == [10] else { return false }
+        chart.quitOptions = { _ in [AppQuitOption(usage: app(10, "Codex"), blockedReason: nil, force: true),
+                                    AppQuitOption(usage: app(12, "Xcode"), blockedReason: "Switch first.")] }
+        button.performClick(nil)
+        guard let multiple = chart.detailPopover?.contentViewController as? MemoryGroupDetailController,
+              multiple.validatesQuitControl(title: nil, items: ["Force Quit Codex": true, "Xcode": false], enabled: true) else { return false }
+        chart.quitOptions = { _ in [AppQuitOption(usage: app(12, "Xcode"), blockedReason: "Switch first.")] }
+        button.performClick(nil)
+        guard let blocked = chart.detailPopover?.contentViewController as? MemoryGroupDetailController,
+              blocked.validatesQuitControl(title: "Quit Xcode", items: nil, enabled: false) else { return false }
+        // No app but leftover helpers: a Stop button that sends exactly those helpers.
+        chart.quitOptions = { _ in [] }
+        var stoppedHelpers: [Int32] = []
+        chart.xcodeHelpers = { $0.contains(ProcessMemoryIdentity(first)) ? [first] : [] }
+        chart.stopXcodeHelpers = { stoppedHelpers += $0.map(\.pid) }
+        button.performClick(nil)
+        guard let helperDetail = chart.detailPopover?.contentViewController as? MemoryGroupDetailController,
+              helperDetail.validatesQuitControl(title: "Stop Xcode helpers (200.0 MB)", items: nil, enabled: true) else { return false }
+        helperDetail.quitButton.performClick(nil)
+        guard stoppedHelpers == [10] else { return false }
+        chart.quitOptions = { _ in [AppQuitOption(usage: app(12, "Xcode"), blockedReason: nil)] }
+        button.performClick(nil)
+        guard let mixed = chart.detailPopover?.contentViewController as? MemoryGroupDetailController,
+              mixed.validatesQuitControl(title: nil, items: ["Xcode": true, "Stop Xcode helpers (200.0 MB)": true],
+                                         enabled: true) else { return false }
+        chart.quitOptions = { _ in [] }
+        chart.xcodeHelpers = { _ in [] }
+        button.performClick(nil)
+        guard let none = chart.detailPopover?.contentViewController as? MemoryGroupDetailController,
+              none.validatesQuitControl(title: nil, items: nil, enabled: false) else { return false }
         return true
     }
 
@@ -290,6 +369,28 @@ private final class MemoryGroupDetailController: NSViewController, NSTableViewDa
     private let members: [ProcessMemoryUsage]
     private let groupTitle: String
     private let age: Int
+    var quitOptions: (() -> [AppQuitOption])?
+    var quitApp: ((AppUsage, Bool) -> Void)?
+    var quitStatus: (() -> String?)?
+    /// Asks before a force quit; replaceable so self-tests never show a modal alert.
+    var confirmForceQuit: (String) -> Bool = { name in
+        let alert = NSAlert()
+        alert.messageText = "Force quit \(name)?"
+        alert.informativeText = "You will lose any unsaved changes in \(name)."
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Force Quit")
+        alert.addButton(withTitle: "Cancel")
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+    var xcodeHelpers: (() -> [ProcessSample])?
+    var stopXcodeHelpers: (([ProcessSample]) -> Void)?
+    private var options: [AppQuitOption] = []
+    private var helpers: [ProcessSample] = []
+    fileprivate let quitButton = NSButton(title: "", target: nil, action: nil)
+    private let quitMenu = NSPopUpButton(frame: .zero, pullsDown: true)
+    private let titleField = NSTextField(labelWithString: "")
+    fileprivate let footnote = NSTextField(labelWithString: "Readable processes · footprint, or resident fallback")
+    private var quitRequested = false
 
     init(segment: ProcessMemorySegment, names: [ProcessMemoryIdentity: String], title: String, age: Int) {
         self.segment = segment
@@ -307,11 +408,24 @@ private final class MemoryGroupDetailController: NSViewController, NSTableViewDa
         let height: CGFloat = min(360, 110 + CGFloat(members.count) * 24)
         view = NSView(frame: NSRect(x: 0, y: 0, width: 450, height: height))
         preferredContentSize = view.frame.size
-        let title = NSTextField(labelWithString: groupTitle)
+        let title = titleField
+        title.stringValue = groupTitle
         title.font = .systemFont(ofSize: 14, weight: .semibold)
         title.lineBreakMode = .byTruncatingTail
         title.frame = NSRect(x: 14, y: height - 32, width: 422, height: 20)
         view.addSubview(title)
+        for control in [quitButton, quitMenu] as [NSControl] {
+            control.controlSize = .small
+            control.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+            control.target = self
+            control.isHidden = true
+            view.addSubview(control)
+        }
+        quitButton.bezelStyle = .rounded
+        quitButton.action = #selector(quitSingleApp)
+        quitMenu.autoenablesItems = false
+        quitMenu.action = #selector(quitChosenApp(_:))
+        configureQuitControl()
         let subtitle = NSTextField(labelWithString: "\(segment.processCount) processes · \(MemoryFormatting.bytes(segment.bytes)) · measured \(age)s ago")
         subtitle.font = .systemFont(ofSize: 10)
         subtitle.textColor = .secondaryLabelColor
@@ -333,7 +447,7 @@ private final class MemoryGroupDetailController: NSViewController, NSTableViewDa
         scroll.autohidesScrollers = true
         scroll.documentView = table
         view.addSubview(scroll)
-        let footnote = NSTextField(labelWithString: "Readable processes · footprint, or resident fallback · read-only breakdown")
+        footnote.lineBreakMode = .byTruncatingTail
         footnote.font = .systemFont(ofSize: 9)
         footnote.textColor = .secondaryLabelColor
         footnote.frame = NSRect(x: 14, y: 10, width: 422, height: 14)
@@ -341,7 +455,124 @@ private final class MemoryGroupDetailController: NSViewController, NSTableViewDa
         table.reloadData()
     }
 
+    /// One action gets a button ("Quit <name>" or "Stop Xcode helpers"); several share a "Quit app" menu.
+    private func configureQuitControl() {
+        options = quitOptions?() ?? []
+        helpers = xcodeHelpers?() ?? []
+        let actionCount = options.count + (helpers.isEmpty ? 0 : 1)
+        quitButton.isHidden = actionCount != 1
+        quitMenu.isHidden = actionCount < 2
+        let control: NSControl
+        if actionCount == 0 {
+            titleField.frame.size.width = 422
+            return
+        } else if let only = options.first, actionCount == 1 {
+            quitButton.title = (only.force ? "Force Quit " : "Quit ") + only.usage.app.name
+            quitButton.isEnabled = only.blockedReason == nil
+            quitButton.toolTip = only.blockedReason ?? (only.force
+                ? "\(only.usage.app.name) did not quit within 20 seconds. Force quit it; unsaved changes are lost."
+                : "Quit \(only.usage.app.name) like Command-Q. It can still ask to save changes. If it is still open after 20 seconds, Force Quit is offered.")
+            control = quitButton
+        } else if actionCount == 1 {
+            quitButton.title = helperTitle
+            quitButton.isEnabled = true
+            quitButton.toolTip = helperToolTip
+            control = quitButton
+        } else {
+            quitMenu.removeAllItems()
+            quitMenu.addItem(withTitle: "Quit app")
+            for (index, option) in options.enumerated() {
+                let item = NSMenuItem(title: (option.force ? "Force Quit " : "") + option.usage.app.name,
+                                      action: nil, keyEquivalent: "")
+                item.tag = index
+                item.isEnabled = option.blockedReason == nil
+                item.toolTip = option.blockedReason
+                quitMenu.menu?.addItem(item)
+            }
+            if !helpers.isEmpty {
+                let item = NSMenuItem(title: helperTitle, action: nil, keyEquivalent: "")
+                item.tag = Self.helperTag
+                item.toolTip = helperToolTip
+                quitMenu.menu?.addItem(item)
+            }
+            quitMenu.toolTip = "Quit one of these apps like Command-Q. Apps can still ask to save changes. An app still open after 20 seconds gets Force Quit."
+            control = quitMenu
+        }
+        control.sizeToFit()
+        let width = min(200, control.frame.width + 4)
+        control.frame = NSRect(x: view.bounds.width - 14 - width, y: view.bounds.height - 34, width: width, height: 24)
+        titleField.frame.size.width = control.frame.minX - 8 - titleField.frame.minX
+    }
+
+    private static let helperTag = -2
+
+    private var helperTitle: String {
+        let ids = Set(helpers.map(ProcessMemoryIdentity.init))
+        let bytes = members.filter { ids.contains($0.identity) }.reduce(UInt64(0)) { $0 + $1.bytes }
+        return "Stop Xcode helpers (\(MemoryFormatting.bytes(bytes)))"
+    }
+
+    private var helperToolTip: String {
+        "Xcode is closed, but these helpers are still running: " +
+            helpers.map { URL(fileURLWithPath: $0.path).lastPathComponent }.joined(separator: ", ") +
+            ". Xcode starts them again when needed. Other processes in this group are left alone."
+    }
+
+    private func requestHelperStop() {
+        guard !helpers.isEmpty else { return }
+        quitRequested = true
+        stopXcodeHelpers?(helpers)
+        refreshQuitStatus()
+    }
+
+    func refreshQuitStatus() {
+        guard isViewLoaded, quitRequested else { return }
+        configureQuitControl()
+        if let status = quitStatus?() {
+            footnote.stringValue = status
+            footnote.toolTip = status
+        }
+    }
+
+    @objc private func quitSingleApp() {
+        if options.isEmpty { requestHelperStop(); return }
+        guard let only = options.first, options.count == 1 else { return }
+        requestQuit(only)
+    }
+
+    @objc private func quitChosenApp(_ sender: NSPopUpButton) {
+        guard let item = sender.selectedItem, sender.indexOfSelectedItem > 0 else { return }
+        if item.tag == Self.helperTag { requestHelperStop(); return }
+        guard options.indices.contains(item.tag) else { return }
+        requestQuit(options[item.tag])
+    }
+
+    private func requestQuit(_ option: AppQuitOption) {
+        guard !option.force || confirmForceQuit(option.usage.app.name) else { return }
+        quitRequested = true
+        quitApp?(option.usage, option.force)
+        refreshQuitStatus()
+    }
+
     func numberOfRows(in tableView: NSTableView) -> Int { members.count }
+
+    /// title: the single-app button, or nil; items: menu entries and whether each is enabled, or nil.
+    func validatesQuitControl(title: String?, items: [String: Bool]?, enabled: Bool) -> Bool {
+        _ = view
+        if let title {
+            guard !quitButton.isHidden, quitMenu.isHidden, quitButton.title == title,
+                  quitButton.isEnabled == enabled, titleField.frame.maxX <= quitButton.frame.minX,
+                  view.bounds.contains(quitButton.frame) else { return false }
+        } else if items == nil {
+            return quitButton.isHidden && quitMenu.isHidden
+        }
+        if let items {
+            let actual = Dictionary(uniqueKeysWithValues: quitMenu.itemArray.dropFirst().map { ($0.title, $0.isEnabled) })
+            guard quitButton.isHidden, !quitMenu.isHidden, actual == items,
+                  view.bounds.contains(quitMenu.frame) else { return false }
+        }
+        return true
+    }
 
     func validatesRows(expected: [Int32]) -> Bool {
         _ = view

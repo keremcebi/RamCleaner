@@ -198,6 +198,18 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
         settings.isBordered = false
         addHeader(settings, NSRect(x: PopoverLayout.width - 50, y: 23, width: 28, height: 28))
         content.addSubview(memoryCard)
+        memoryCard.processChart.quitOptions = { [weak self] identities in
+            guard let monitor = self?.monitor else { return [] }
+            return monitor.runningApps(among: identities).map {
+                AppQuitOption(usage: $0, blockedReason: monitor.quitBlockReason(for: $0), force: monitor.canForceQuit($0))
+            }
+        }
+        memoryCard.processChart.quitApp = { [weak self] usage, force in
+            if force { self?.monitor.forceQuit(usage) } else { self?.monitor.quit(usage) }
+        }
+        memoryCard.processChart.quitStatus = { [weak self] in self?.monitor.actionMessage }
+        memoryCard.processChart.xcodeHelpers = { [weak self] in self?.monitor.leftoverXcodeHelpers(among: $0) ?? [] }
+        memoryCard.processChart.stopXcodeHelpers = { [weak self] in self?.monitor.stopXcodeHelpers($0) }
         content.addSubview(agentHeading)
         configureTable(agentTable, in: agentScroll)
         content.addSubview(agentScroll)
