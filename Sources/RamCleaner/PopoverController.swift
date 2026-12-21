@@ -860,9 +860,7 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
         host.quietSeconds(processActivity: monitor.assistant.agentQuietActivity)
     }
 
-    private static func hostKey(_ host: AgentHostSummary) -> String {
-        "\(host.sample.pid):\(host.sample.startSeconds):\(host.sample.startMicroseconds)"
-    }
+    private static func hostKey(_ host: AgentHostSummary) -> String { MemoryMonitor.agentHostKey(host) }
 
     @objc private func stopIdleAgentChats() {
         let targets = idleChatStopTargets
@@ -874,12 +872,12 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
         let now = ProcessInfo.processInfo.systemUptime
         var averages: [String: UInt64] = [:]
         rows.forEach { averages[Self.hostKey($0.host)] = recentAverageFootprint(of: $0.host, now: now) }
-        let expectedBytes = averages.values.reduce(UInt64(0)) { total, bytes in
-            let (sum, overflow) = total.addingReportingOverflow(bytes)
-            return overflow ? .max : sum
-        }
-        idleSavingsLabel.stringValue = "Stopping \(rows.count) idle chat\(rows.count == 1 ? "" : "s")… Saving ~\(MemoryFormatting.bytes(expectedBytes))"
-        idleSavingsLabel.toolTip = "The chats' average memory over the 3 seconds before the click."
+        // Remember each host's processes, so they can be measured again after the stop.
+        var members: [String: Set<ProcessIdentity>] = [:]
+        rows.forEach { members[Self.hostKey($0.host)] = monitor.hostMembers($0.host) }
+        let expectedBytes = MemoryMonitor.saturatingSum(averages.values)
+        idleSavingsLabel.stringValue = "Stopping \(rows.count) idle chat\(rows.count == 1 ? "" : "s")… Expected ~\(MemoryFormatting.bytes(expectedBytes))"
+        idleSavingsLabel.toolTip = "Expected: the chats' average memory over the 3 seconds before the click. The memory actually freed is measured after they stop."
         agentStatus.stringValue = ""
         agentStatus.toolTip = nil
         update()
@@ -901,25 +899,39 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
             let failure = results.first { !$0.result.ok }?.result.message
             // Count each host once, even when several of its chats were stopped.
             let stoppedHosts = Set(results.filter(\.result.ok).map { Self.hostKey($0.row.host) })
-            let savedBytes = stoppedHosts.reduce(UInt64(0)) { total, key in
-                let (sum, overflow) = total.addingReportingOverflow(averages[key] ?? 0)
-                return overflow ? .max : sum
-            }
-            let savings = stopped > 0
+            let before = averages.filter { stoppedHosts.contains($0.key) }
+            let estimate = MemoryMonitor.saturatingSum(before.values)
+            let stoppedText = stopped > 0
                 ? (failure == nil ? "Stopped \(stopped) idle chat\(stopped == 1 ? "" : "s")" : "Stopped \(stopped) of \(rows.count) idle chats")
-                    + " · Saved ~\(MemoryFormatting.bytes(savedBytes))"
                 : ""
             let error = failure.map { stopped > 0 ? $0 : "Stopped 0 of \(rows.count) idle chats. \($0)" } ?? ""
-            lastAgentStopResult = AgentChatStopper.Result(ok: failure == nil, message: [savings, error]
-                .filter { !$0.isEmpty }.joined(separator: ". "))
-            idleSavingsLabel.stringValue = savings
-            idleSavingsLabel.toolTip = savings.isEmpty ? nil
-                : "Saved memory is the stopped chats' average memory over the 3 seconds before the click."
+            let measuringText = stoppedText.isEmpty ? "" : stoppedText + " · Measuring…"
+            idleSavingsLabel.stringValue = measuringText
+            idleSavingsLabel.toolTip = stoppedText.isEmpty ? nil
+                : "Expected ~\(MemoryFormatting.bytes(estimate)). Measuring what the stopped chats' processes use now."
             agentStatus.stringValue = error
             agentStatus.toolTip = error.isEmpty ? nil : error
             agentStatus.textColor = .systemRed
             update()
+            lastAgentStopResult = AgentChatStopper.Result(ok: failure == nil, message: [stoppedText, error]
+                .filter { !$0.isEmpty }.joined(separator: ". "))
             monitor.refresh()
+            var savings = ""
+            if !stoppedText.isEmpty {
+                let freed = await monitor.measureFreedMemory(before: before, members: members.filter { stoppedHosts.contains($0.key) })
+                savings = stoppedText + (freed.map { " · Freed \(MemoryFormatting.bytes($0))" }
+                    ?? " · Freed ~\(MemoryFormatting.bytes(estimate)) (estimate)")
+                // A newer stop may have taken the label meanwhile; leave it alone then.
+                if idleSavingsLabel.stringValue == measuringText {
+                    idleSavingsLabel.stringValue = savings
+                    idleSavingsLabel.toolTip = freed == nil
+                        ? "Could not measure the processes again, so this is the chats' average memory over the 3 seconds before the click."
+                        : "Measured: the chats' average memory over the 3 seconds before the click, minus what their processes use now. Expected ~\(MemoryFormatting.bytes(estimate))."
+                    lastAgentStopResult = AgentChatStopper.Result(ok: failure == nil, message: [savings, error]
+                        .filter { !$0.isEmpty }.joined(separator: ". "))
+                    update()
+                }
+            }
             // Clear both after a while, unless a newer action has replaced them.
             try? await Task.sleep(for: .seconds(Self.savedMessageDuration))
             if idleSavingsLabel.stringValue == savings {
@@ -938,7 +950,12 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
         guard let row = sender.row, let chat = row.chat, canStop(row),
               stoppingChats.insert(row.key).inserted else { return }
         lastAgentStopResult = nil
-        agentStatus.stringValue = "Stopping \(row.host.activity.provider == .codex ? "Codex" : "Claude") chat…"
+        // Freeze the host's 3-second average and its processes at the click, to measure what the stop frees.
+        let key = Self.hostKey(row.host)
+        let before = recentAverageFootprint(of: row.host, now: ProcessInfo.processInfo.systemUptime)
+        let members = monitor.hostMembers(row.host)
+        agentStatus.stringValue = "Stopping \(row.host.activity.provider == .codex ? "Codex" : "Claude") chat… Expected ~\(MemoryFormatting.bytes(before))"
+        agentStatus.toolTip = "Expected: the chat's average memory over the 3 seconds before the click. The memory actually freed is measured after it stops."
         agentStatus.textColor = .secondaryLabelColor
         update()
         Task {
@@ -947,11 +964,24 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
             }.value
             stoppingChats.remove(row.key)
             lastAgentStopResult = result
-            agentStatus.stringValue = result.message
-            agentStatus.toolTip = result.message
+            let measuringText = result.ok ? result.message + " · Measuring…" : result.message
+            agentStatus.stringValue = measuringText
+            agentStatus.toolTip = result.ok ? "Expected ~\(MemoryFormatting.bytes(before)). Measuring what the chat's processes use now." : result.message
             agentStatus.textColor = result.ok ? .secondaryLabelColor : .systemRed
             update()
             monitor.refresh()
+            guard result.ok else { return }
+            let freed = await monitor.measureFreedMemory(before: [key: before], members: [key: members])
+            // A newer action may have taken the status line meanwhile; leave it alone then.
+            guard agentStatus.stringValue == measuringText else { return }
+            let message = result.message + (freed.map { " · Freed \(MemoryFormatting.bytes($0))" }
+                ?? " · Freed ~\(MemoryFormatting.bytes(before)) (estimate)")
+            agentStatus.stringValue = message
+            agentStatus.toolTip = freed == nil
+                ? "Could not measure the processes again, so this is the chat's average memory over the 3 seconds before the click."
+                : "Measured: the chat's average memory over the 3 seconds before the click, minus what its processes use now. Expected ~\(MemoryFormatting.bytes(before))."
+            lastAgentStopResult = AgentChatStopper.Result(ok: true, message: message)
+            update()
         }
     }
 

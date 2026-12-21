@@ -358,6 +358,16 @@ final class MemoryMonitor {
                         key: "\(host.sample.pid):\(host.sample.startSeconds):\(host.sample.startMicroseconds):\($0.id)") }
         }.filter { autoStoppingChats.insert($0.key).inserted }
         guard !targets.isEmpty else { return }
+        // Freeze each host's memory and processes from this scan, to measure what the stop frees.
+        var before: [String: UInt64] = [:]
+        var members: [String: Set<ProcessIdentity>] = [:]
+        var hostKeyByChat: [String: String] = [:]
+        for target in targets {
+            let hostKey = Self.agentHostKey(target.host)
+            before[hostKey] = target.host.footprintBytes
+            if members[hostKey] == nil { members[hostKey] = hostMembers(target.host) }
+            hostKeyByChat[target.key] = hostKey
+        }
         // Different hosts stop at the same time; chats that share a host go one after another.
         let byHost = Dictionary(grouping: targets, by: { "\($0.host.sample.pid):\($0.host.sample.startSeconds)" }).values
         Task {
@@ -377,16 +387,28 @@ final class MemoryMonitor {
             }
             let stopped = results.filter(\.ok).count
             let failure = results.first { !$0.ok }?.message
+            let stoppedText = "Automatically stopped \(stopped) AI chat\(stopped == 1 ? "" : "s") idle for 15+ minutes."
+            let measuringText = stoppedText + " Measuring freed memory…" + (failure.map { " \($0)" } ?? "")
             if stopped > 0 || failure != nil {
-                actionMessage = stopped > 0
-                    ? "Automatically stopped \(stopped) AI chat\(stopped == 1 ? "" : "s") idle for 15+ minutes."
-                        + (failure.map { " \($0)" } ?? "")
-                    : "Automatic idle chat stop failed: \(failure ?? "")"
+                actionMessage = stopped > 0 ? measuringText : "Automatic idle chat stop failed: \(failure ?? "")"
             }
             refresh()
             // Keep failed keys blocked for a while so a chat that will not stop is not retried every scan.
             let failed = Set(results.filter { !$0.ok }.map(\.key))
             autoStoppingChats.subtract(results.filter(\.ok).map(\.key))
+            if stopped > 0 {
+                // Count each host once, even when several of its chats were stopped.
+                let stoppedHosts = Set(results.filter(\.ok).compactMap { hostKeyByChat[$0.key] })
+                let stoppedBefore = before.filter { stoppedHosts.contains($0.key) }
+                let freed = await measureFreedMemory(before: stoppedBefore,
+                                                     members: members.filter { stoppedHosts.contains($0.key) })
+                let freedText = freed.map { " Freed \(MemoryFormatting.bytes($0))." }
+                    ?? " Freed ~\(MemoryFormatting.bytes(Self.saturatingSum(stoppedBefore.values))) (estimate)."
+                // A newer message may have replaced this one meanwhile; leave it alone then.
+                if actionMessage == measuringText {
+                    actionMessage = stoppedText + freedText + (failure.map { " \($0)" } ?? "")
+                }
+            }
             if !failed.isEmpty {
                 try? await Task.sleep(for: .seconds(5 * 60))
                 autoStoppingChats.subtract(failed)
