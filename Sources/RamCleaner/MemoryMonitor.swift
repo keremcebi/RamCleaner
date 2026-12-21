@@ -193,6 +193,7 @@ final class MemoryMonitor {
             recordHistorySample(memory: result.0, samples: result.4, uptime: sampleUptime)
             runAssistant()
             runAdvisorIfNeeded()
+            autoStopIdleChats()
             onUpdate?()
             if pendingProcessRefresh {
                 let queuedByUser = pendingUserRefresh
@@ -297,6 +298,59 @@ final class MemoryMonitor {
         guard !processReadFailed, let sampled = lastProcessSampleUptime,
               ProcessInfo.processInfo.systemUptime - sampled <= 30 else { return [] }
         return processes.filter(\.canManuallyStopGradle)
+    }
+
+    /// Chats idle this long are stopped without asking, whether or not the panel is open.
+    static let autoStopIdleChatSeconds: TimeInterval = 15 * 60
+    /// Chat keys ("pid:start:micro:chatID") being stopped automatically.
+    private(set) var autoStoppingChats: Set<String> = []
+
+    /// Stops finished chats inactive for 15+ minutes, and unknown-state Claude chats quiet for 15+ minutes.
+    private func autoStopIdleChats() {
+        guard !diagnosticMode else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let quiet = assistant.agentQuietActivity
+        let targets = agentHosts.flatMap { host in
+            (host.stoppableIdleChats(minimumIdleSeconds: Self.autoStopIdleChatSeconds, now: now) +
+             host.stoppableUnknownChats(processActivity: quiet, minimumQuietSeconds: Self.autoStopIdleChatSeconds))
+                .map { (host: host, chat: $0,
+                        key: "\(host.sample.pid):\(host.sample.startSeconds):\(host.sample.startMicroseconds):\($0.id)") }
+        }.filter { autoStoppingChats.insert($0.key).inserted }
+        guard !targets.isEmpty else { return }
+        // Different hosts stop at the same time; chats that share a host go one after another.
+        let byHost = Dictionary(grouping: targets, by: { "\($0.host.sample.pid):\($0.host.sample.startSeconds)" }).values
+        Task {
+            let results = await withTaskGroup(of: [(key: String, ok: Bool, message: String)].self) { group in
+                for hostTargets in byHost {
+                    let items = hostTargets.map { (host: $0.host, chat: $0.chat, key: $0.key) }
+                    group.addTask(priority: .utility) {
+                        items.map { item in
+                            let result = AgentChatStopper.stop(host: item.host, chat: item.chat)
+                            return (key: item.key, ok: result.ok, message: result.message)
+                        }
+                    }
+                }
+                var all: [(key: String, ok: Bool, message: String)] = []
+                for await hostResults in group { all += hostResults }
+                return all
+            }
+            let stopped = results.filter(\.ok).count
+            let failure = results.first { !$0.ok }?.message
+            if stopped > 0 || failure != nil {
+                actionMessage = stopped > 0
+                    ? "Automatically stopped \(stopped) AI chat\(stopped == 1 ? "" : "s") idle for 15+ minutes."
+                        + (failure.map { " \($0)" } ?? "")
+                    : "Automatic idle chat stop failed: \(failure ?? "")"
+            }
+            refresh()
+            // Keep failed keys blocked for a while so a chat that will not stop is not retried every scan.
+            let failed = Set(results.filter { !$0.ok }.map(\.key))
+            autoStoppingChats.subtract(results.filter(\.ok).map(\.key))
+            if !failed.isEmpty {
+                try? await Task.sleep(for: .seconds(5 * 60))
+                autoStoppingChats.subtract(failed)
+            }
+        }
     }
 
     var manualLocalhosts: [ProcessEntry] {

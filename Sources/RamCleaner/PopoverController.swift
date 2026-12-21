@@ -93,13 +93,13 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
     private var agentRows: [AgentChatRow] = []
     private var stoppingChats: Set<String> = []
     private var lastAgentStopResult: AgentChatStopper.Result?
-    private let stopIdleChatsButton = NSButton(title: "Stop idle 10m+", target: nil, action: nil)
+    private let stopIdleChatsButton = NSButton(title: "Stop idle 5m+", target: nil, action: nil)
     private var idleChatStopTargets: [AgentChatRow] = []
     private var hostFootprintSamples: [String: [(uptime: TimeInterval, bytes: UInt64)]] = [:]
     private var lastRecordedHostSampleUptime: TimeInterval?
     private static let savingsAverageWindow: TimeInterval = 3
     private static let savedMessageDuration: TimeInterval = 30
-    private static let idleChatStopMinimumSeconds: TimeInterval = 600
+    private static let idleChatStopMinimumSeconds: TimeInterval = 300
     private static let unknownChatManualStopQuietSeconds: TimeInterval = 120
     var agentStopDidSucceed: Bool? { lastAgentStopResult?.ok }
     private let refreshButton = NSButton()
@@ -803,13 +803,13 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
             (host.stoppableIdleChats(minimumIdleSeconds: Self.idleChatStopMinimumSeconds, now: now) +
              host.stoppableUnknownChats(processActivity: quiet, minimumQuietSeconds: Self.idleChatStopMinimumSeconds))
                 .map { AgentChatRow(host: host, chat: $0) }
-        }.filter { !stoppingChats.contains($0.key) }
+        }.filter { !stoppingChats.contains($0.key) && !monitor.autoStoppingChats.contains($0.key) }
         let count = idleChatStopTargets.count
-        stopIdleChatsButton.title = count > 0 ? "Stop idle 10m+ (\(count))" : "Stop idle 10m+"
+        stopIdleChatsButton.title = count > 0 ? "Stop idle 5m+ (\(count))" : "Stop idle 5m+"
         stopIdleChatsButton.isEnabled = count > 0
         stopIdleChatsButton.toolTip = count > 0
-            ? "Stop \(count) chat\(count == 1 ? "" : "s") finished and inactive for 10+ minutes, or with an unknown state and quiet for 10+ minutes."
-            : "No stoppable chats have been finished and inactive, or quiet with an unknown state, for 10+ minutes."
+            ? "Stop \(count) chat\(count == 1 ? "" : "s") finished and inactive for 5+ minutes, or with an unknown state and quiet for 5+ minutes."
+            : "No stoppable chats have been finished and inactive, or quiet with an unknown state, for 5+ minutes."
         recordHostFootprints(hosts: hosts)
     }
 
