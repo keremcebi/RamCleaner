@@ -27,11 +27,19 @@ public struct SimulatorDevice: Sendable {
         }
     }
 
+    /// Runtimes live under /Library/Developer/CoreSimulator, or, for downloaded
+    /// runtimes on newer macOS, in a cryptex that cryptexd mounts under /var/run.
+    private static let runtimeRoots = [
+        "/Library/Developer/CoreSimulator/",
+        "/private/var/run/com.apple.security.cryptexd/mnt/",
+        "/var/run/com.apple.security.cryptexd/mnt/",
+    ]
+
     private static func isRoot(_ sample: ProcessSample) -> Bool {
         sample.isOwnedByCurrentUser && sample.startSeconds > 0 &&
             sample.path.hasSuffix("/launchd_sim") &&
             (sample.path.contains("/CoreSimulator.framework/") ||
-             (sample.path.hasPrefix("/Library/Developer/CoreSimulator/") &&
+             (runtimeRoots.contains { sample.path.hasPrefix($0) } &&
               sample.path.contains(".simruntime/Contents/Resources/RuntimeRoot/sbin/")))
     }
 

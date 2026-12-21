@@ -45,6 +45,19 @@ final class SimulatorDeviceTests: XCTestCase {
         }
     }
 
+    func testCryptexMountedRuntimeIsRecognized() throws {
+        let cryptexPath = "/private/var/run/com.apple.security.cryptexd/mnt/com.apple.iPhoneOS.SimulatorRuntime-v24.3.64.0.zyIPae/Library/Developer/CoreSimulator/Profiles/Runtimes/iOS 27.3.simruntime/Contents/Resources/RuntimeRoot/sbin/launchd_sim"
+        try withDevice { _, id, _, details in
+            let cryptex = ProcessLaunchDetails(sample: sample(900_001, path: cryptexPath),
+                arguments: [cryptexPath] + details.arguments.dropFirst(), workingDirectory: nil)
+            XCTAssertEqual(SimulatorDevice.identify(details: cryptex)?.id, id)
+            let elsewhere = "/tmp/fake/iOS.simruntime/Contents/Resources/RuntimeRoot/sbin/launchd_sim"
+            let spoofed = ProcessLaunchDetails(sample: sample(900_001, path: elsewhere),
+                arguments: [elsewhere] + details.arguments.dropFirst(), workingDirectory: nil)
+            XCTAssertNil(SimulatorDevice.identify(details: spoofed))
+        }
+    }
+
     func testStoppedDeletedMismatchedAndNonIOSDevicesAreRejected() throws {
         try withDevice { directory, _, metadata, details in
             for (key, value) in [("state", 1 as Any), ("isDeleted", true as Any),
