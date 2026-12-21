@@ -1,6 +1,18 @@
 import AppKit
 import RamCleanerCore
 
+/// The macOS-style warning shown before any force quit.
+@MainActor
+func confirmForceQuitAlert(_ name: String) -> Bool {
+    let alert = NSAlert()
+    alert.messageText = "Force quit \(name)?"
+    alert.informativeText = "You will lose any unsaved changes in \(name)."
+    alert.alertStyle = .warning
+    alert.addButton(withTitle: "Force Quit")
+    alert.addButton(withTitle: "Cancel")
+    return alert.runModal() == .alertFirstButtonReturn
+}
+
 /// A running app in a chart group; force is offered only after its normal Quit timed out.
 struct AppQuitOption {
     let usage: AppUsage
@@ -26,6 +38,12 @@ final class ProcessMemoryChart: NSView {
     /// Leftover Xcode helpers in a group, and the action that stops them.
     var xcodeHelpers: ((Set<ProcessMemoryIdentity>) -> [ProcessSample])?
     var stopXcodeHelpers: (([ProcessSample]) -> Void)?
+    /// Replaceable so self-tests never show a modal alert.
+    var confirmForceQuit: (String) -> Bool = confirmForceQuitAlert
+    /// The one action each legend entry's close icon performs, if any.
+    private enum LegendAction { case quit(AppQuitOption), stopHelpers([ProcessSample]) }
+    private var legendActions: [LegendAction?] = []
+    private var legendCloseButtons: [NSButton] = []
     private var plot: NSRect {
         NSRect(x: 42, y: 28, width: max(1, bounds.width - 42), height: max(1, bounds.height - 134))
     }
@@ -51,7 +69,15 @@ final class ProcessMemoryChart: NSView {
             button.setAccessibilityHelp("Open the process memory breakdown for this group.")
             addSubview(button)
             legendButtons.append(button)
+            let close = NSButton(image: NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: "Quit")!,
+                                 target: self, action: #selector(performLegendAction(_:)))
+            close.isBordered = false
+            close.imageScaling = .scaleProportionallyDown
+            close.isHidden = true
+            addSubview(close)
+            legendCloseButtons.append(close)
         }
+        legendActions = latestSegments.map(legendAction(for:))
         for (index, button) in legendButtons.enumerated() {
             button.isHidden = index >= latestSegments.count
             guard !button.isHidden else { continue }
@@ -60,6 +86,27 @@ final class ProcessMemoryChart: NSView {
             button.title = "\(shortName(for: segment)) (\(MemoryFormatting.bytes(segment.bytes))) ›"
             button.toolTip = summary(for: segment, sampleTime: bars.last?.sampleTime ?? now)
             button.setAccessibilityLabel("\(name(for: segment)), \(MemoryFormatting.bytes(segment.bytes)). Show processes.")
+        }
+        for (index, close) in legendCloseButtons.enumerated() {
+            close.tag = index
+            let action = legendActions.indices.contains(index) ? legendActions[index] : nil
+            close.isHidden = action == nil
+            switch action {
+            case .quit(let option)?:
+                let name = option.usage.app.name
+                close.contentTintColor = option.force ? .systemRed : .tertiaryLabelColor
+                close.toolTip = option.force
+                    ? "Force quit \(name). It did not quit within 20 seconds; unsaved changes are lost."
+                    : "Quit \(name) like Command-Q. It can still ask to save changes."
+                close.setAccessibilityLabel((option.force ? "Force quit " : "Quit ") + name)
+            case .stopHelpers(let helpers)?:
+                close.contentTintColor = .tertiaryLabelColor
+                close.toolTip = "Stop leftover Xcode helpers: " +
+                    helpers.map { URL(fileURLWithPath: $0.path).lastPathComponent }.joined(separator: ", ") +
+                    ". Xcode starts them again when needed."
+                close.setAccessibilityLabel("Stop Xcode helpers")
+            case nil: break
+            }
         }
         (detailPopover?.contentViewController as? MemoryGroupDetailController)?.refreshQuitStatus()
         needsLayout = true
@@ -76,7 +123,16 @@ final class ProcessMemoryChart: NSView {
         for (index, button) in legendButtons.enumerated() {
             let x = CGFloat(index % 2) * bounds.width / 2
             let y = CGFloat(index / 2) * 16 + plot.maxY + 25
-            button.frame = NSRect(x: x + 11, y: y, width: max(1, bounds.width / 2 - 15), height: 16)
+            let column = max(1, bounds.width / 2 - 15)
+            guard legendCloseButtons.indices.contains(index), !legendCloseButtons[index].isHidden else {
+                button.frame = NSRect(x: x + 11, y: y, width: column, height: 16)
+                continue
+            }
+            // The close icon sits right after the name; the name truncates first when space is short.
+            let text = (button.title as NSString).size(withAttributes: [.font: button.font ?? NSFont.systemFont(ofSize: 9)]).width + 6
+            let width = min(text, column - 16)
+            button.frame = NSRect(x: x + 11, y: y, width: width, height: 16)
+            legendCloseButtons[index].frame = NSRect(x: button.frame.maxX + 1, y: y + 2, width: 12, height: 12)
         }
     }
 
@@ -208,6 +264,29 @@ final class ProcessMemoryChart: NSView {
         showDetails(segment, sampleTime: frame.sampleTime, anchor: NSRect(x: point.x, y: point.y, width: 1, height: 1))
     }
 
+    /// A close icon only when one click has one clear meaning: a single quittable app, or leftover helpers only.
+    private func legendAction(for segment: ProcessMemorySegment) -> LegendAction? {
+        let identities = Set(segment.members.map(\.identity))
+        let apps = quitOptions?(identities) ?? []
+        let helpers = xcodeHelpers?(identities) ?? []
+        if apps.count == 1, helpers.isEmpty, let only = apps.first, only.blockedReason == nil { return .quit(only) }
+        if apps.isEmpty, !helpers.isEmpty { return .stopHelpers(helpers) }
+        return nil
+    }
+
+    @objc private func performLegendAction(_ sender: NSButton) {
+        guard legendActions.indices.contains(sender.tag), let action = legendActions[sender.tag] else { return }
+        switch action {
+        case .quit(let option):
+            guard !option.force || confirmForceQuit(option.usage.app.name) else { return }
+            quitApp?(option.usage, option.force)
+        case .stopHelpers(let helpers):
+            stopXcodeHelpers?(helpers)
+        }
+        sender.isHidden = true
+        needsLayout = true
+    }
+
     @objc private func showLegendGroup(_ sender: NSButton) {
         guard latestSegments.indices.contains(sender.tag), let frame = bars.last else { return }
         showDetails(latestSegments[sender.tag], sampleTime: frame.sampleTime, anchor: sender.frame)
@@ -251,13 +330,35 @@ final class ProcessMemoryChart: NSView {
         chart.showDetails(segment, sampleTime: frame.sampleTime, anchor: NSRect(origin: point, size: .zero))
         guard let earlier = chart.detailPopover?.contentViewController as? MemoryGroupDetailController,
               earlier.validatesRows(expected: [10, 11]) else { return false }
-        // Quit controls: one app gets a button, several get a menu, a blocked app is disabled. Nothing is quit.
         let app = { (pid: Int32, name: String) -> AppUsage in
             let sample = ProcessSample(pid: pid, parentPID: 1, residentBytes: 1_048_576, name: name,
                                        path: "/Applications/\(name).app/Contents/MacOS/\(name)", startSeconds: 100)
             return AppGrouping.group(apps: [AppIdentity(pid: pid, name: name, bundlePath: "/Applications/\(name).app",
                                                         bundleIdentifier: nil)], processes: [sample])[0]
         }
+        // Legend close icon: one quittable app quits directly; blocked apps get no icon.
+        var legendQuits: [Int32] = []
+        chart.quitOptions = { $0.contains(ProcessMemoryIdentity(first)) ? [AppQuitOption(usage: app(10, "Codex"), blockedReason: nil)] : [] }
+        chart.quitApp = { usage, _ in legendQuits.append(usage.id) }
+        chart.detailPopover = nil
+        chart.update(history: history, now: 101)
+        chart.layoutSubtreeIfNeeded()
+        guard let close = chart.legendCloseButtons.first, !close.isHidden,
+              close.frame.minX >= chart.legendButtons[0].frame.maxX, chart.bounds.contains(close.frame) else { return false }
+        close.performClick(nil)
+        guard legendQuits == [10], chart.detailPopover == nil else { return false }
+        chart.quitOptions = { _ in [AppQuitOption(usage: app(10, "Codex"), blockedReason: "In use.")] }
+        chart.update(history: history, now: 101)
+        guard chart.legendCloseButtons[0].isHidden else { return false }
+        chart.quitOptions = { _ in [AppQuitOption(usage: app(10, "Codex"), blockedReason: nil, force: true)] }
+        chart.confirmForceQuit = { _ in false }
+        chart.update(history: history, now: 101)
+        chart.legendCloseButtons[0].performClick(nil)
+        guard legendQuits == [10] else { return false }
+        chart.quitOptions = nil
+        chart.update(history: history, now: 101)
+        guard chart.legendCloseButtons[0].isHidden else { return false }
+        // Quit controls: one app gets a button, several get a menu, a blocked app is disabled. Nothing is quit.
         var quitRequests: [Int32] = []
         var forced: [Int32] = []
         chart.quitApp = { quitRequests.append($0.id); if $1 { forced.append($0.id) } }
@@ -373,15 +474,7 @@ private final class MemoryGroupDetailController: NSViewController, NSTableViewDa
     var quitApp: ((AppUsage, Bool) -> Void)?
     var quitStatus: (() -> String?)?
     /// Asks before a force quit; replaceable so self-tests never show a modal alert.
-    var confirmForceQuit: (String) -> Bool = { name in
-        let alert = NSAlert()
-        alert.messageText = "Force quit \(name)?"
-        alert.informativeText = "You will lose any unsaved changes in \(name)."
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: "Force Quit")
-        alert.addButton(withTitle: "Cancel")
-        return alert.runModal() == .alertFirstButtonReturn
-    }
+    var confirmForceQuit: (String) -> Bool = confirmForceQuitAlert
     var xcodeHelpers: (() -> [ProcessSample])?
     var stopXcodeHelpers: (([ProcessSample]) -> Void)?
     private var options: [AppQuitOption] = []
