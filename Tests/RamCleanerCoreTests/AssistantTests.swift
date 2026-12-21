@@ -40,6 +40,26 @@ final class AssistantTests: XCTestCase {
         XCTAssertEqual(foreground.reason, "App in use")
     }
 
+    func testReadBurstsResetIdleUnlessReadsAreIgnored() {
+        var counting = ActivityTracker()
+        var writesOnly = ActivityTracker(countsDiskReads: false)
+        for tracker in [0, 1] {
+            func update(_ s: ProcessSample, _ now: Double) -> ProcessActivity {
+                tracker == 0 ? counting.update(samples: [s], foregroundPIDs: [], now: now)[10]!
+                    : writesOnly.update(samples: [s], foregroundPIDs: [], now: now)[10]!
+            }
+            _ = update(sample(), 0)
+            _ = update(sample(), 10)
+            _ = update(sample(), 20)
+            // A 1 MiB page-in burst in 3 seconds, like an idle Claude worker under memory pressure.
+            let read = update(sample(read: 1_048_576), 23)
+            XCTAssertEqual(read.idleSeconds, tracker == 0 ? 0 : 23)
+            let write = update(sample(read: 1_048_576, written: 1_048_576), 26)
+            XCTAssertEqual(write.idleSeconds, 0)
+            XCTAssertEqual(write.reason, "Disk activity at or above 64 KiB/s")
+        }
+    }
+
     func testSleepGapsMissingCountersAndReusedPidNeverInheritIdle() {
         var tracker = ActivityTracker()
         _ = tracker.update(samples: [sample()], foregroundPIDs: [], now: 0)

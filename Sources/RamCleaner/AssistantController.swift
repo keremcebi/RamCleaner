@@ -18,7 +18,9 @@ final class AssistantState {
     private var tracker = ActivityTracker()
     /// Chat processes only, measured by their own CPU and disk activity. Unlike `activity`, an unknown
     /// chat state does not count as busy here, so a quiet chat whose state the bridge lost can be stopped.
-    private var agentQuietTracker = ActivityTracker()
+    /// Disk reads are ignored: idle Claude workers page their large binary back in under memory pressure,
+    /// so reads would keep every chat "active". Real chat work writes its transcript.
+    private var agentQuietTracker = ActivityTracker(countsDiskReads: false)
     private(set) var agentQuietActivity: [Int32: ProcessActivity] = [:]
     private var developmentIdleTracker = DevelopmentIdleTracker()
     private var awaitingExit: [ProcessIdentity: (bytes: UInt64, time: TimeInterval, actionID: String)] = [:]

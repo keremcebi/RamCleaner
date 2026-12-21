@@ -88,6 +88,8 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
     private let agentTable = NSTableView()
     private let agentScroll = NSScrollView()
     private let agentStatus = label("", size: 10, color: .secondaryLabelColor)
+    /// "Stop idle" progress and saved memory, beside the button.
+    private let idleSavingsLabel = label("", size: 11, weight: .bold, color: .systemGreen)
     private var agentRows: [AgentChatRow] = []
     private var stoppingChats: Set<String> = []
     private var lastAgentStopResult: AgentChatStopper.Result?
@@ -200,6 +202,8 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
         configureTable(agentTable, in: agentScroll)
         content.addSubview(agentScroll)
         content.addSubview(agentStatus)
+        idleSavingsLabel.alignment = .right
+        content.addSubview(idleSavingsLabel)
         stopIdleChatsButton.bezelStyle = .rounded
         stopIdleChatsButton.controlSize = .small
         stopIdleChatsButton.target = self
@@ -390,8 +394,14 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
             memoryCard.needsLayout = true
         case .chats:
             agentHeading.isHidden = false
-            let stopIdleWidth: CGFloat = 170
-            agentHeading.frame = NSRect(x: 20, y: 0, width: PopoverLayout.contentWidth - stopIdleWidth - 8, height: 26)
+            let stopIdleWidth = max(120, ceil(stopIdleChatsButton.fittingSize.width))
+            idleSavingsLabel.isHidden = idleSavingsLabel.stringValue.isEmpty
+            let savingsWidth = idleSavingsLabel.isHidden ? 0 : min(300, ceil(idleSavingsLabel.fittingSize.width) + 2)
+            let savingsGap: CGFloat = idleSavingsLabel.isHidden ? 0 : 8
+            agentHeading.frame = NSRect(x: 20, y: 0, width: PopoverLayout.contentWidth - stopIdleWidth - 12 - savingsWidth - savingsGap,
+                                        height: 26)
+            idleSavingsLabel.frame = NSRect(x: 16 + PopoverLayout.contentWidth - stopIdleWidth - 8 - savingsWidth, y: 5,
+                                            width: savingsWidth, height: 16)
             stopIdleChatsButton.isHidden = agentRows.isEmpty
             stopIdleChatsButton.frame = NSRect(x: 16 + PopoverLayout.contentWidth - stopIdleWidth, y: 1,
                                                width: stopIdleWidth, height: 24)
@@ -856,9 +866,10 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
             let (sum, overflow) = total.addingReportingOverflow(bytes)
             return overflow ? .max : sum
         }
-        agentStatus.stringValue = "Stopping \(rows.count) idle chat\(rows.count == 1 ? "" : "s")… Saving ~\(MemoryFormatting.bytes(expectedBytes))."
-        agentStatus.toolTip = "The chats' average memory over the 3 seconds before the click."
-        agentStatus.textColor = .secondaryLabelColor
+        idleSavingsLabel.stringValue = "Stopping \(rows.count) idle chat\(rows.count == 1 ? "" : "s")… Saving ~\(MemoryFormatting.bytes(expectedBytes))"
+        idleSavingsLabel.toolTip = "The chats' average memory over the 3 seconds before the click."
+        agentStatus.stringValue = ""
+        agentStatus.toolTip = nil
         update()
         // Stop different hosts at the same time; chats that share a host go one after another.
         let rowsByHost = Dictionary(grouping: rows, by: { Self.hostKey($0.host) }).values.map(Array.init)
@@ -882,23 +893,31 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
                 let (sum, overflow) = total.addingReportingOverflow(averages[key] ?? 0)
                 return overflow ? .max : sum
             }
-            let saved = stopped > 0 ? " Saved ~\(MemoryFormatting.bytes(savedBytes))." : ""
-            let message = failure.map { "Stopped \(stopped) of \(rows.count) idle chats.\(saved) \($0)" }
-                ?? "Stopped \(stopped) idle chat\(stopped == 1 ? "" : "s").\(saved)"
-            let result = AgentChatStopper.Result(ok: failure == nil, message: message)
-            lastAgentStopResult = result
-            agentStatus.stringValue = message
-            agentStatus.toolTip = stopped > 0
-                ? message + " Saved memory is the stopped chats' average memory over the 3 seconds before the click."
-                : message
-            agentStatus.textColor = result.ok ? .secondaryLabelColor : .systemRed
+            let savings = stopped > 0
+                ? (failure == nil ? "Stopped \(stopped) idle chat\(stopped == 1 ? "" : "s")" : "Stopped \(stopped) of \(rows.count) idle chats")
+                    + " · Saved ~\(MemoryFormatting.bytes(savedBytes))"
+                : ""
+            let error = failure.map { stopped > 0 ? $0 : "Stopped 0 of \(rows.count) idle chats. \($0)" } ?? ""
+            lastAgentStopResult = AgentChatStopper.Result(ok: failure == nil, message: [savings, error]
+                .filter { !$0.isEmpty }.joined(separator: ". "))
+            idleSavingsLabel.stringValue = savings
+            idleSavingsLabel.toolTip = savings.isEmpty ? nil
+                : "Saved memory is the stopped chats' average memory over the 3 seconds before the click."
+            agentStatus.stringValue = error
+            agentStatus.toolTip = error.isEmpty ? nil : error
+            agentStatus.textColor = .systemRed
             update()
             monitor.refresh()
-            // Clear the message, errors included, after a while unless a newer action has replaced it.
+            // Clear both after a while, unless a newer action has replaced them.
             try? await Task.sleep(for: .seconds(Self.savedMessageDuration))
-            guard agentStatus.stringValue == message else { return }
-            agentStatus.stringValue = ""
-            agentStatus.toolTip = nil
+            if idleSavingsLabel.stringValue == savings {
+                idleSavingsLabel.stringValue = ""
+                idleSavingsLabel.toolTip = nil
+            }
+            if agentStatus.stringValue == error {
+                agentStatus.stringValue = ""
+                agentStatus.toolTip = nil
+            }
             update()
         }
     }
@@ -908,6 +927,7 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
               stoppingChats.insert(row.key).inserted else { return }
         lastAgentStopResult = nil
         agentStatus.stringValue = "Stopping \(row.host.activity.provider == .codex ? "Codex" : "Claude") chat…"
+        agentStatus.textColor = .secondaryLabelColor
         update()
         Task {
             let result = await Task.detached(priority: .userInitiated) {

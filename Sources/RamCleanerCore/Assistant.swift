@@ -40,7 +40,10 @@ public struct ActivityTracker: Sendable {
         let cpuBusySamples: Int
     }
     private var observations: [ProcessIdentity: Observation] = [:]
-    public init() {}
+    /// When false, only disk writes count as disk activity. Idle processes still read under memory
+    /// pressure (page-ins of evicted code, small file polls), which otherwise looks like work.
+    public let countsDiskReads: Bool
+    public init(countsDiskReads: Bool = true) { self.countsDiskReads = countsDiskReads }
     public mutating func reset() { observations.removeAll() }
 
     public mutating func update(samples: [ProcessSample], foregroundPIDs: Set<Int32>,
@@ -75,7 +78,8 @@ public struct ActivityTracker: Sendable {
                     cpuBusySamples = min(2, previous.cpuBusySamples + 1)
                 }
                 // Rates keep the tolerances consistent with both the 3s and 10s scan intervals.
-                let diskBytesPerSecond = (Double(read - oldRead) + Double(written - oldWritten)) / elapsed
+                let readBytes = countsDiskReads ? Double(read - oldRead) : 0
+                let diskBytesPerSecond = (readBytes + Double(written - oldWritten)) / elapsed
                 let sustainedCPU = cpuBusySamples >= 2 && cpuBusySeconds >= 10
                 let significantDisk = diskBytesPerSecond >= 65_536
                 let significantGrowth = Double(growth) > max(4_194_304, elapsed * 1_048_576)
