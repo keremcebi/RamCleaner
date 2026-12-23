@@ -135,6 +135,47 @@ final class SimulatorActivityTests: XCTestCase {
         XCTAssertEqual(result["B"]?.state, .unattended)
     }
 
+    func testOnlyIdleDevicesShutDownAutomaticallyAfterTenMinutes() throws {
+        var tracker = SimulatorActivityTracker()
+        let devices = [device("A", pid: 10)]
+        let early = try XCTUnwrap(run(devices, seconds: 595, tracker: &tracker) { _ in [] }["A"])
+        XCTAssertEqual(early.state, .idle)
+        XCTAssertFalse(early.canAutoShutDown)
+        XCTAssertEqual(early.autoShutdownNote, "auto shutdown at 10m")
+        XCTAssertEqual(run(devices, seconds: 0, tracker: &tracker, from: 600) { _ in [] }["A"]?.canAutoShutDown, true)
+        // Time asleep was not observed, so the count starts over.
+        XCTAssertEqual(run(devices, seconds: 0, tracker: &tracker, from: 5_000) { _ in [] }["A"]?.canAutoShutDown, false)
+
+        for state in [SimulatorActivity.State.learning, .inUse, .unattended] {
+            let activity = SimulatorActivity(state: state, idleSeconds: 9_000, unattendedSeconds: 9_000,
+                                             appCPUPercent: 0, gpuPercent: 0, reason: "")
+            XCTAssertFalse(activity.canAutoShutDown)
+            XCTAssertNil(activity.autoShutdownNote)
+        }
+    }
+
+    func testAttachedToolsPreventAutomaticShutdown() throws {
+        let still = app("A", cpuSeconds: 1)
+        let tools = ["flutter run": sample(12, parent: 10, "/runtime/RuntimeRoot/usr/bin/log"),
+                     "UI test": sample(12, parent: 10, "/runtime/usr/libexec/testmanagerd"),
+                     "idb": sample(12, "/opt/homebrew/bin/idb_companion")]
+        for (name, tool) in tools {
+            var tracker = SimulatorActivityTracker()
+            let attached = try XCTUnwrap(run([device("A", pid: 10)], seconds: 1_800, tracker: &tracker) { _ in [still, tool] }["A"])
+            XCTAssertEqual(attached.state, .idle, name)
+            XCTAssertFalse(attached.canAutoShutDown, name)
+            XCTAssertEqual(attached.autoShutdownNote, "kept on for now", name)
+            // Ten minutes after the tool detaches, the device may shut down.
+            let after = { (_: Double) in [still] }
+            XCTAssertEqual(run([device("A", pid: 10)], seconds: 590, tracker: &tracker, from: 1_805, samples: after)["A"]?.canAutoShutDown, false, name)
+            XCTAssertEqual(run([device("A", pid: 10)], seconds: 0, tracker: &tracker, from: 2_400, samples: after)["A"]?.canAutoShutDown, true, name)
+        }
+        // The Mac's own log command is not a session on the device.
+        var tracker = SimulatorActivityTracker()
+        let host = run([device("A", pid: 10)], seconds: 600, tracker: &tracker) { _ in [self.sample(12, "/usr/bin/log")] }
+        XCTAssertEqual(host["A"]?.canAutoShutDown, true)
+    }
+
     func testSleepGapAndRebootStartOver() {
         var tracker = SimulatorActivityTracker()
         XCTAssertEqual(run([device("A", pid: 10)], seconds: 90, tracker: &tracker) { _ in [] }["A"]?.state, .idle)

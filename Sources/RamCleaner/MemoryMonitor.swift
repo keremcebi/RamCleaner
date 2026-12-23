@@ -57,6 +57,8 @@ final class MemoryMonitor {
     private var quitTimer: Timer?
     private var pendingQuits: [ProcessIdentity: PendingQuit] = [:]
     private var developmentStopRequests: Set<ProcessIdentity> = []
+    /// When automatic shutdown was last tried for each boot, so one that will not stop is not retried every scan.
+    private var autoShutdownAttempts: [ProcessIdentity: TimeInterval] = [:]
 
     private struct PendingQuit {
         enum Target { case process(ProcessEntry), app(AppUsage), forcedApp(AppUsage), xcodeHelper(ProcessSample), emulator(ProcessEntry), gradle(ProcessEntry), localhost(ProcessEntry), developmentTool(ProcessEntry), simulator(SimulatorDevice) }
@@ -64,6 +66,8 @@ final class MemoryMonitor {
         let target: Target
         var forceRequested = false
         let actionID: String
+        /// RamCleaner started this itself, so messages and history must not call it manual.
+        var automatic = false
 
         var name: String {
             switch target {
@@ -204,6 +208,7 @@ final class MemoryMonitor {
             runAssistant()
             runAdvisorIfNeeded()
             autoStopIdleChats()
+            autoShutdownIdleSimulators()
             onUpdate?()
             if pendingProcessRefresh {
                 let queuedByUser = pendingUserRefresh
@@ -435,7 +440,22 @@ final class MemoryMonitor {
         manualSimulators.first { ProcessIdentity($0.root) == ProcessIdentity(entry.sample) }
     }
 
-    func shutdownSimulator(_ device: SimulatorDevice) {
+    private static let autoShutdownRetrySeconds: TimeInterval = 5 * 60
+
+    /// Shuts down simulators that were observed idle, with no tool attached, for 10+ minutes.
+    private func autoShutdownIdleSimulators() {
+        guard !diagnosticMode else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        autoShutdownAttempts = autoShutdownAttempts.filter { now - $0.value < Self.autoShutdownRetrySeconds }
+        for device in manualSimulators where simulatorActivity[device.id]?.canAutoShutDown == true {
+            let identity = ProcessIdentity(device.root)
+            guard autoShutdownAttempts[identity] == nil, !isQuitting(device.root) else { continue }
+            autoShutdownAttempts[identity] = now
+            shutdownSimulator(device, automatic: true)
+        }
+    }
+
+    func shutdownSimulator(_ device: SimulatorDevice, automatic: Bool = false) {
         guard manualSimulators.contains(where: {
             $0.id == device.id && $0.deviceSetPath == device.deviceSetPath &&
                 ProcessIdentity($0.root) == ProcessIdentity(device.root)
@@ -446,14 +466,15 @@ final class MemoryMonitor {
         let identity = ProcessIdentity(device.root)
         guard !isQuitting(device.root) else { return }
         developmentStopRequests.insert(identity)
-        actionMessage = "Shutting down \(device.name) (\(device.runtime))…"
+        actionMessage = automatic ? "Shutting down \(device.name) (\(device.runtime)), idle for 10+ minutes…"
+            : "Shutting down \(device.name) (\(device.runtime))…"
         Task {
             let result = await Task.detached(priority: .userInitiated) {
                 device.requestShutdown()
             }.value
             developmentStopRequests.remove(identity)
             completeQuitRequest(sample: device.root, target: .simulator(device),
-                                actionID: UUID().uuidString, result: result)
+                                actionID: UUID().uuidString, result: result, automatic: automatic)
             onUpdate?()
         }
     }
@@ -628,11 +649,13 @@ final class MemoryMonitor {
         completeQuitRequest(sample: sample, target: target, actionID: actionID, result: result)
     }
 
-    private func completeQuitRequest(sample: ProcessSample, target: PendingQuit.Target, actionID: String, result: Int32) {
+    private func completeQuitRequest(sample: ProcessSample, target: PendingQuit.Target, actionID: String, result: Int32,
+                                     automatic: Bool = false) {
         let identity = ProcessIdentity(sample)
         let now = ProcessInfo.processInfo.systemUptime
-        recordHistoryEvent(HistoryEvent(kind: result == 0 ? .manualStopRequested : .actionRejected,
-            message: result == 0 ? "Manual quit requested." : "Manual quit rejected by the native activity/identity check.",
+        let kind = automatic ? "Automatic" : "Manual"
+        recordHistoryEvent(HistoryEvent(kind: result != 0 ? .actionRejected : automatic ? .automaticStopRequested : .manualStopRequested,
+            message: result == 0 ? "\(kind) quit requested." : "\(kind) quit rejected by the native activity/identity check.",
             identity: identity, actionID: actionID, result: result,
             previousFootprintBytes: sample.footprintBytes ?? sample.residentBytes))
         guard result == 0 else {
@@ -662,7 +685,8 @@ final class MemoryMonitor {
             }
             refresh(); return
         }
-        var pending = PendingQuit(attempt: QuitAttempt(sample: sample, now: now), target: target, actionID: actionID)
+        var pending = PendingQuit(attempt: QuitAttempt(sample: sample, now: now), target: target, actionID: actionID,
+                                  automatic: automatic)
         if case .forcedApp = target { pending.forceRequested = true }
         pendingQuits[identity] = pending
         switch target {
@@ -696,7 +720,11 @@ final class MemoryMonitor {
             switch pending.attempt.advance(now: now, isRunning: status == 0) {
             case .waiting: break
             case .exited:
-                finishQuit(identity, message: "\(pending.name) \(pending.forceRequested ? "was force quit" : "exited").", outcome: .exited)
+                var message = "\(pending.name) \(pending.forceRequested ? "was force quit" : "exited")."
+                if pending.automatic, case let .simulator(device) = pending.target {
+                    message = "Automatically shut down \(device.name), idle for 10+ minutes. It was using \(MemoryFormatting.bytes(device.memoryBytes))."
+                }
+                finishQuit(identity, message: message, outcome: .exited)
             case .timedOut:
                 finishQuit(identity, message: "\(pending.name) is still running after force quit. Try Activity Monitor.", outcome: .unconfirmed)
             case .forceStop:
@@ -786,7 +814,9 @@ final class MemoryMonitor {
 
     private func finishQuit(_ identity: ProcessIdentity, message: String, outcome: HistoryEvent.Outcome) {
         let pending = pendingQuits.removeValue(forKey: identity)
-        recordHistoryEvent(HistoryEvent(kind: .manualQuitFinished, message: message,
+        let kind: HistoryEvent.Kind = pending?.automatic != true ? .manualQuitFinished
+            : outcome == .exited ? .automaticExitObserved : .automaticExitUnconfirmed
+        recordHistoryEvent(HistoryEvent(kind: kind, message: message,
             identity: identity, actionID: pending?.actionID, outcome: outcome))
         if pendingQuits.isEmpty {
             quitTimer?.invalidate()

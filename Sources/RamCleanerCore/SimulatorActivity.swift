@@ -20,6 +20,22 @@ public struct SimulatorActivity: Sendable, Equatable {
     public let gpuPercent: Double?
     public let reason: String
 
+    /// Simulators unused this long are shut down without asking.
+    public static let autoShutdownSeconds: TimeInterval = 10 * 60
+
+    /// Interaction is required to be absent too: an attached `flutter run` or UI test session can sit
+    /// still for a long time, and shutting down would end it. Only observed time counts.
+    public var canAutoShutDown: Bool {
+        state == .idle && idleSeconds >= Self.autoShutdownSeconds && unattendedSeconds >= Self.autoShutdownSeconds
+    }
+
+    /// What automatic shutdown will do with an idle device; nil for the other states, which it never touches.
+    public var autoShutdownNote: String? {
+        guard state == .idle else { return nil }
+        return idleSeconds >= Self.autoShutdownSeconds && !canAutoShutDown ? "kept on for now"
+            : "auto shutdown at \(Int(Self.autoShutdownSeconds / 60))m"
+    }
+
     public var label: String {
         switch state {
         case .learning: return "Checking activity…"
@@ -36,7 +52,7 @@ public struct SimulatorActivity: Sendable, Equatable {
         case .inUse: return "In use now: \(reason)."
         case .unattended:
             return "Busy (\(reason)), but no interaction seen for \(Int(unattendedSeconds / 60)) minutes: no app launch, "
-                + "UI test, debugger or Simulator window in front. It may be a long task or an animation left running."
+                + "UI test, flutter run, debugger or Simulator window in front. It may be a long task or an animation left running."
         case .idle: return "Idle: no app activity, screen updates or debugging seen for \(Int(idleSeconds / 60)) minutes."
         }
     }
@@ -155,10 +171,12 @@ public struct SimulatorActivityTracker: Sendable {
     }
 
     /// UI test sessions run testmanagerd inside the device or a "-Runner" app on it; idb keeps a companion running.
+    /// `flutter run` streams the device's log (`simctl spawn <id> log stream`) for as long as it is attached.
     /// Short-lived simctl commands are not used: tools also run them just to list devices.
     private static func isDrivenByTool(_ device: SimulatorDevice, apps: [ProcessSample], samples: [ProcessSample]) -> Bool {
         apps.contains { $0.path.hasSuffix("-Runner") } || samples.contains {
-            ($0.parentPID == device.root.pid && $0.path.hasSuffix("/testmanagerd")) || $0.path.hasSuffix("/idb_companion")
+            ($0.parentPID == device.root.pid && ($0.path.hasSuffix("/testmanagerd") || $0.path.hasSuffix("/usr/bin/log")))
+                || $0.path.hasSuffix("/idb_companion")
         }
     }
 
