@@ -22,6 +22,9 @@ final class MemoryMonitor {
     var apps: [AppUsage] = []
     var processes: [ProcessEntry] = []
     private var simulatorDevices: [SimulatorDevice] = []
+    private var simulatorTracker = SimulatorActivityTracker()
+    /// By device ID; refreshed with each process scan.
+    private(set) var simulatorActivity: [String: SimulatorActivity] = [:]
     private var highMemoryEntries: [ProcessEntry] = []
     private let originInspector = ProcessOriginInspector()
     private(set) var processOrigins: [ProcessIdentity: ProcessOriginSummary] = [:]
@@ -168,7 +171,9 @@ final class MemoryMonitor {
                 } ?? []
                 let origins = await originInspector.summaries(entries: highMemory, samples: processes ?? [], now: sampleUptime)
                 let simulators = SimulatorDevice.read(samples: processes ?? [])
-                return (memory, usage, webKit, entries, processes, highMemory, origins, memoryProcesses, simulators)
+                let simulatorGPU = simulators.isEmpty ? nil : SimulatorActivityTracker.readGPU(samples: processes ?? [])
+                return (memory, usage, webKit, entries, processes, highMemory, origins, memoryProcesses, simulators,
+                        simulatorGPU)
             }.value
             isRefreshing = false
             // Keep the user's indicator active if their click queued another scan.
@@ -182,6 +187,10 @@ final class MemoryMonitor {
                 apps = usage
                 self.processes = result.3
                 simulatorDevices = result.8
+                let frontmostBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+                simulatorActivity = simulatorTracker.update(
+                    devices: simulatorDevices, samples: result.4 ?? [], gpuNanoseconds: result.9,
+                    simulatorAppInFront: frontmostBundle == "com.apple.iphonesimulator", now: sampleUptime)
                 highMemoryEntries = result.5
                 processOrigins = result.6
                 sharedWebKitBytes = result.2.reduce(0) { $0 + $1.residentBytes }

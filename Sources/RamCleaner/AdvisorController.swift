@@ -158,7 +158,9 @@ extension MemoryMonitor {
         var builder = AdvisorSnapshotBuilder()
         let simulators = manualSimulators
         var seen = Set(simulators.map { ProcessIdentity($0.root) })
-        for device in simulators { builder.addSimulator(device, canShutDown: !isQuitting(device.root)) }
+        for device in simulators {
+            builder.addSimulator(device, canShutDown: !isQuitting(device.root), activity: simulatorActivity[device.id])
+        }
         let cleanup = cleanupOpportunities.map(\.entry) + manualGradleDaemons + manualEmulators + manualLocalhosts + manualDevelopmentTools
         let candidates = (highMemoryProcesses + cleanup)
             .filter { seen.insert(ProcessIdentity($0.sample)).inserted }

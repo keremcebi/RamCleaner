@@ -7,7 +7,9 @@ let package = Package(
     products: [.executable(name: "RamCleaner", targets: ["RamCleaner"])],
     targets: [
         .systemLibrary(name: "CSQLite"),
-        .target(name: "CMemory", linkerSettings: [.linkedLibrary("proc")]),
+        .target(name: "CMemory", linkerSettings: [
+            .linkedLibrary("proc"), .linkedFramework("IOKit"), .linkedFramework("CoreFoundation"),
+        ]),
         .target(name: "RamCleanerCore", dependencies: ["CMemory", "CSQLite"]),
         .executableTarget(name: "RamCleaner", dependencies: ["RamCleanerCore"]),
         .testTarget(name: "RamCleanerCoreTests", dependencies: ["RamCleanerCore"]),

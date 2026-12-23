@@ -72,6 +72,9 @@ int rc_stop_localhost_process(int32_t pid, uint64_t start_seconds, uint64_t star
 int rc_stop_idle_process(int32_t pid, uint64_t start_seconds, uint64_t start_microseconds,
                         const char *path, int force, uint64_t cpu, uint64_t read_bytes,
                         uint64_t written_bytes, uint64_t footprint);
+// Accumulated GPU nanoseconds per PID, from the driver's unprivileged IORegistry counters.
+// Returns 0 when this Mac's GPU driver does not publish them (Intel).
+int rc_read_gpu_nanoseconds(const int32_t *pids, size_t count, uint64_t *nanoseconds);
 typedef struct {
     uint64_t resident;
     uint64_t footprint;

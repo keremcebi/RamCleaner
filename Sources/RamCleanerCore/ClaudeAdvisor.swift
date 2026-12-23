@@ -232,14 +232,16 @@ public struct AdvisorSnapshotBuilder: Sendable {
         refs.append(ref)
     }
 
-    public mutating func addSimulator(_ device: SimulatorDevice, canShutDown: Bool, idleMinutes: Int? = nil) {
+    public mutating func addSimulator(_ device: SimulatorDevice, canShutDown: Bool, activity: SimulatorActivity? = nil) {
         let ref = nextRef()
         let allowed: [AdvisorAction] = canShutDown ? [.shutdownSimulator] : []
+        let observed = activity.flatMap { $0.state == .learning ? nil : $0 }
         items.append(AdvisorItem(
             ref: ref, kind: .simulator, category: "iOS Simulator", title: device.name,
-            context: device.runtime, executable: "Simulator", project: nil,
+            context: ([device.runtime + "."] + (activity.map { [$0.summary] } ?? [])).joined(separator: " "), executable: "Simulator", project: nil,
             memoryMb: Int(device.memoryBytes / 1_048_576), processCount: device.processCount,
-            cpuPercent: nil, idleMinutes: idleMinutes, ageMinutes: ageMinutes(device.root),
+            cpuPercent: observed.map { ($0.appCPUPercent * 10).rounded() / 10 },
+            idleMinutes: observed.map { Int($0.idleSeconds / 60) }, ageMinutes: ageMinutes(device.root),
             listeningPorts: [], memoryTrendMbPerHour: nil, agentState: nil,
             allowedActions: allowed, blockedReason: canShutDown ? nil : "Shutdown not available"))
         records[ref] = .init(target: .simulator(deviceID: device.id, root: ProcessIdentity(device.root)),

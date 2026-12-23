@@ -1,9 +1,12 @@
 #include "CMemory.h"
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOKitLib.h>
 #include <libproc.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <malloc/malloc.h>
 #include <sys/sysctl.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -362,4 +365,52 @@ int rc_stop_idle_process(int32_t pid, uint64_t seconds, uint64_t microseconds,
 
 void rc_release_unused_allocations(void) {
     malloc_zone_pressure_relief(NULL, 0);
+}
+
+// Each GPU client names its process ("pid 123, Name") and lists its accumulated GPU time.
+static int read_gpu_client(io_registry_entry_t client, pid_t *pid, uint64_t *nanoseconds) {
+    CFTypeRef creator = IORegistryEntryCreateCFProperty(client, CFSTR("IOUserClientCreator"), NULL, 0);
+    CFTypeRef usage = IORegistryEntryCreateCFProperty(client, CFSTR("AppUsage"), NULL, 0);
+    char text[128] = {0};
+    int found = creator && usage && CFGetTypeID(creator) == CFStringGetTypeID() &&
+        CFGetTypeID(usage) == CFArrayGetTypeID() &&
+        CFStringGetCString(creator, text, sizeof(text), kCFStringEncodingUTF8) && sscanf(text, "pid %d", pid) == 1;
+    *nanoseconds = 0;
+    for (CFIndex i = 0; found && i < CFArrayGetCount(usage); i++) {
+        CFTypeRef item = CFArrayGetValueAtIndex(usage, i);
+        if (CFGetTypeID(item) != CFDictionaryGetTypeID()) continue;
+        CFTypeRef time = CFDictionaryGetValue(item, CFSTR("accumulatedGPUTime"));
+        int64_t value = 0;
+        if (time && CFGetTypeID(time) == CFNumberGetTypeID() &&
+            CFNumberGetValue(time, kCFNumberSInt64Type, &value) && value > 0) *nanoseconds += value;
+    }
+    if (creator) CFRelease(creator);
+    if (usage) CFRelease(usage);
+    return found;
+}
+
+int rc_read_gpu_nanoseconds(const int32_t *pids, size_t count, uint64_t *nanoseconds) {
+    memset(nanoseconds, 0, count * sizeof(*nanoseconds));
+    io_iterator_t accelerators = 0;
+    if (IOServiceGetMatchingServices(0, IOServiceMatching("IOAccelerator"), &accelerators) != KERN_SUCCESS) return 0;
+    int available = 0;
+    io_registry_entry_t accelerator, client;
+    while ((accelerator = IOIteratorNext(accelerators))) {
+        io_iterator_t clients = 0;
+        if (IORegistryEntryGetChildIterator(accelerator, kIOServicePlane, &clients) == KERN_SUCCESS) {
+            while ((client = IOIteratorNext(clients))) {
+                pid_t pid = 0;
+                uint64_t value = 0;
+                if (read_gpu_client(client, &pid, &value)) {
+                    available = 1;
+                    for (size_t i = 0; i < count; i++) if (pids[i] == pid) nanoseconds[i] += value;
+                }
+                IOObjectRelease(client);
+            }
+            IOObjectRelease(clients);
+        }
+        IOObjectRelease(accelerator);
+    }
+    IOObjectRelease(accelerators);
+    return available;
 }

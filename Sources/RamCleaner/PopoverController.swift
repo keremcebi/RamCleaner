@@ -1221,10 +1221,15 @@ final class PopoverController: NSViewController, NSTableViewDataSource, NSTableV
         cell.nameField.toolTip = "\(device.name) · \(device.runtime)\n\(device.id)"
         cell.detailField.stringValue = "\(device.processCount) processes"
         cell.detailField.toolTip = "PID \(device.root.pid) and its runtime services"
-        cell.activityField.stringValue = "\(device.runtime) · Booted · manual shutdown"
+        let activity = monitor.simulatorActivity[device.id]
+        cell.activityField.stringValue = "\(device.runtime) · \(activity?.label ?? "Booted") · manual shutdown"
         cell.activityField.textColor = .secondaryLabelColor
         cell.activityField.isHidden = false
-        cell.activityField.toolTip = "Shutdown ends apps and tests running inside this simulator."
+        let rates = activity.map { activity in
+            String(format: "App CPU: %.1f%%", activity.appCPUPercent) +
+                (activity.gpuPercent.map { String(format: " · Screen GPU: %.1f%%", $0) } ?? "") + "\n"
+        } ?? ""
+        cell.activityField.toolTip = rates + "In use means an app is working, the screen is updating, a debugger is attached, or the Simulator window is in front. Running unattended means it is still busy, but no app launch, UI test, debugger or front window was seen for 10+ minutes. iOS background services are ignored.\nShutdown ends apps and tests running inside this simulator."
         cell.originField.isHidden = true
         cell.memoryField.stringValue = MemoryFormatting.bytes(device.memoryBytes)
         cell.memoryField.toolTip = "Total runtime process footprints, including compressed memory; resident memory is used when footprint is unavailable. Shared simulator host services are excluded."
