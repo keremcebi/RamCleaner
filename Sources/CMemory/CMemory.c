@@ -1,6 +1,7 @@
 #include "CMemory.h"
 #include <libproc.h>
 #include <mach/mach.h>
+#include <mach/mach_time.h>
 #include <malloc/malloc.h>
 #include <sys/sysctl.h>
 #include <stdlib.h>
@@ -150,6 +151,14 @@ int rc_read_memory(rc_memory *result) {
     return 1;
 }
 
+// proc_pid_rusage reports CPU time in Mach ticks: 125/3 ns each on Apple Silicon, 1 ns on Intel.
+static uint64_t cpu_nanoseconds(const struct rusage_info_v2 *usage) {
+    uint64_t ticks = usage->ri_user_time + usage->ri_system_time;
+    mach_timebase_info_data_t timebase = {0};
+    if (mach_timebase_info(&timebase) != KERN_SUCCESS || !timebase.denom) return ticks;
+    return (uint64_t)((__uint128_t)ticks * timebase.numer / timebase.denom);
+}
+
 static rc_process *read_processes(size_t *count, int all_users, rc_process_coverage *coverage) {
     *count = 0;
     if (coverage) memset(coverage, 0, sizeof(*coverage));
@@ -209,7 +218,7 @@ static rc_process *read_processes(size_t *count, int all_users, rc_process_cover
         if (proc_pid_rusage(pids[i], RUSAGE_INFO_V2, (rusage_info_t *)&usage) == 0) {
             entry->footprint_bytes = usage.ri_phys_footprint;
             entry->footprint_available = 1;
-            entry->cpu_nanoseconds = usage.ri_user_time + usage.ri_system_time;
+            entry->cpu_nanoseconds = cpu_nanoseconds(&usage);
             entry->disk_read_bytes = usage.ri_diskio_bytesread;
             entry->disk_written_bytes = usage.ri_diskio_byteswritten;
             entry->activity_available = 1;
@@ -343,7 +352,8 @@ int rc_stop_idle_process(int32_t pid, uint64_t seconds, uint64_t microseconds,
                         uint64_t written_bytes, uint64_t footprint) {
     struct rusage_info_v2 usage = {0};
     if (proc_pid_rusage(pid, RUSAGE_INFO_V2, (rusage_info_t *)&usage) != 0) return ESRCH;
-    uint64_t current_cpu = usage.ri_user_time + usage.ri_system_time;
+    uint64_t current_cpu = cpu_nanoseconds(&usage);
+    // 10 ms is 1% of a core for one second, the scan interval while the panel is open.
     if (current_cpu < cpu || current_cpu - cpu > 10000000 ||
         usage.ri_diskio_bytesread != read_bytes || usage.ri_diskio_byteswritten != written_bytes ||
         (usage.ri_phys_footprint > footprint && usage.ri_phys_footprint - footprint > 1048576)) return EBUSY;

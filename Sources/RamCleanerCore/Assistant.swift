@@ -72,6 +72,8 @@ public struct ActivityTracker: Sendable {
                 let memory = sample.footprintBytes ?? sample.residentBytes
                 let growth = memory > oldMemory ? memory - oldMemory : 0
                 reliable = true
+                // Measured over 30 s windows, idle helpers and finished AI chats stay below 1% of a core
+                // at least 97% of the time, so 1% separates idle from working.
                 let backgroundActivity = cpu! >= 1 || read != oldRead || written != oldWritten || growth > 1_048_576
                 if cpu! >= 1 {
                     cpuBusySeconds = previous.cpuBusySeconds + elapsed

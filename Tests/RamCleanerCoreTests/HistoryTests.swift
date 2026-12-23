@@ -49,6 +49,7 @@ final class HistoryTests: XCTestCase {
         try await reopened.export(to: export, now: now)
         let saved = try XCTUnwrap(exported(export).first)
         XCTAssertEqual(saved.sessionID, "session-one")
+        XCTAssertEqual(saved.schemaVersion, 2, "Version 1 means CPU values in Mach ticks")
         XCTAssertEqual(saved.memory?.used, 1024 * 1_048_576)
         let process = try XCTUnwrap(saved.processes.first)
         XCTAssertEqual(process.identity.pid, 10)

@@ -351,6 +351,69 @@ final class AssistantTests: XCTestCase {
         XCTAssertNil(planner.next(opportunities: [candidate], grants: grants, pressure: .critical, enabled: true, now: 20))
     }
 
+    /// The kernel reports CPU in Mach ticks (125/3 ns on Apple Silicon); samples must hold real nanoseconds.
+    func testSampledCPUMatchesKnownBurn() throws {
+        func sampled() throws -> UInt64 {
+            let own = ProcessInfo.processInfo.processIdentifier
+            return try XCTUnwrap(ProcessSample.readAll()?.first { $0.pid == own }?.cpuNanoseconds)
+        }
+        func processCPU() -> UInt64 { clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID) }
+        let outerStart = processCPU()
+        let before = try sampled()
+        let start = processCPU()
+        while processCPU() - start < 300_000_000 {}
+        let burned = Double(processCPU() - start)
+        let after = try sampled()
+        let outer = Double(processCPU() - outerStart)
+        // The samples lie between the two clock pairs, so their difference must too (5% for clock lag).
+        let measured = Double(after - before)
+        XCTAssertGreaterThanOrEqual(measured, burned * 0.95)
+        XCTAssertLessThanOrEqual(measured, outer * 1.05)
+    }
+
+    /// 100 ms of work after the sample must block the signal, so both readings must share one unit.
+    func testNativeIdleGuardRejectsBriefCPUWorkSinceSample() throws {
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        child.arguments = ["-u", "-c", """
+            import sys, time
+            print('ready')
+            sys.stdin.readline()
+            end = time.process_time() + 0.1
+            while time.process_time() < end: pass
+            print('done')
+            time.sleep(60)
+            """]
+        let input = Pipe(), output = Pipe()
+        child.standardInput = input
+        child.standardOutput = output
+        child.standardError = FileHandle.nullDevice
+        try child.run()
+        defer { if child.isRunning { child.terminate(); child.waitUntilExit() } }
+        func sampled() throws -> ProcessSample {
+            try XCTUnwrap(ProcessSample.readAll()?.first { $0.pid == child.processIdentifier })
+        }
+        XCTAssertFalse(output.fileHandleForReading.availableData.isEmpty)
+        let before = try sampled()
+        input.fileHandleForWriting.write(Data("go\n".utf8))
+        XCTAssertFalse(output.fileHandleForReading.availableData.isEmpty)
+        let after = try sampled()
+        let used = Double(try XCTUnwrap(after.cpuNanoseconds)) - Double(try XCTUnwrap(before.cpuNanoseconds))
+        XCTAssertGreaterThanOrEqual(used, 95_000_000)
+        XCTAssertLessThan(used, 200_000_000)
+        // Only the CPU reading is old, so nothing else can cause the rejection.
+        let stale = ProcessSample(pid: after.pid, parentPID: after.parentPID,
+            residentBytes: after.residentBytes, name: after.name, path: after.path,
+            startSeconds: after.startSeconds, startMicroseconds: after.startMicroseconds,
+            footprintBytes: after.footprintBytes, cpuNanoseconds: before.cpuNanoseconds,
+            diskReadBytes: after.diskReadBytes, diskWrittenBytes: after.diskWrittenBytes)
+        XCTAssertEqual(stale.requestIdleStop(force: true), EBUSY)
+        XCTAssertTrue(child.isRunning)
+        XCTAssertEqual(after.requestIdleStop(), 0)
+        child.waitUntilExit()
+        XCTAssertEqual(child.terminationStatus, SIGTERM)
+    }
+
     func testNativeIdleGuardRejectsChangedCountersThenStopsOnlyFixture() throws {
         let child = Process()
         child.executableURL = URL(fileURLWithPath: "/usr/bin/python3")

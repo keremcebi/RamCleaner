@@ -103,6 +103,9 @@ public struct HistoryEvent: Codable, Sendable {
 
 /// A self-contained observation. Missing readings stay missing; old live readings are never substituted.
 public struct HistoryRecord: Codable, Sendable {
+    /// Version 1 records on Apple Silicon hold CPU time in Mach ticks: multiply their `cpuNanoseconds`
+    /// and `cpuPercent` by 125/3. Version 2 holds real nanoseconds and percentages.
+    public static let currentSchemaVersion = 2
     public let schemaVersion: Int
     public let sessionID: String
     public let appVersion: String
@@ -125,7 +128,7 @@ public struct HistoryRecord: Codable, Sendable {
                 foregroundPID: Int32? = nil, foregroundBundleIdentifier: String? = nil,
                 panelVisible: Bool = false, rules: HistoryRules,
                 apps: [HistoricalApp] = [], processes: [HistoricalProcess] = [], event: HistoryEvent? = nil) {
-        schemaVersion = 1; self.sessionID = sessionID; self.appVersion = appVersion
+        schemaVersion = Self.currentSchemaVersion; self.sessionID = sessionID; self.appVersion = appVersion
         self.date = date; self.uptime = uptime; self.memory = memory
         self.processReadFailed = processReadFailed; self.readableProcessCount = readableProcessCount
         self.foregroundPID = foregroundPID; self.foregroundBundleIdentifier = foregroundBundleIdentifier
